@@ -162,6 +162,17 @@ impl FrameworkState {
                 ));
                 self.pending_flat_targets.push(insight.clone());
             } else {
+                // Alpha output is an ordered command stream. A later
+                // directional insight for the same source/symbol supersedes a
+                // Flat emitted earlier in this Slice (UW uses Flat -> Up when
+                // canceling a deferred removal). Leaving that Flat queued
+                // would append a zero target after the new directional target,
+                // strand the active insight, and keep ImmediateExecutionModel
+                // at zero until another rebalance trigger.
+                self.pending_flat_targets.retain(|pending| {
+                    pending.symbol.id.sid != insight.symbol.id.sid
+                        || pending.source_model != insight.source_model
+                });
                 let mut ins = insight.clone();
                 if ins.reference_value.is_none() {
                     ins.reference_value = prices.get(&ins.symbol.id.sid).copied();
@@ -1012,6 +1023,33 @@ mod tests {
         }
     }
 
+    struct DirectionQuantityPcm;
+
+    impl IPortfolioConstructionModel for DirectionQuantityPcm {
+        fn create_targets(
+            &mut self,
+            insights: &[InsightForPcm],
+            _portfolio_value: Decimal,
+            _prices: &HashMap<u64, Decimal>,
+        ) -> Vec<PortfolioTarget> {
+            insights
+                .iter()
+                .map(|insight| {
+                    let quantity = match insight.direction {
+                        PcmDir::Up => dec!(10),
+                        PcmDir::Flat => Decimal::ZERO,
+                        PcmDir::Down => dec!(-10),
+                    };
+                    PortfolioTarget::new(insight.symbol.clone(), quantity)
+                })
+                .collect()
+        }
+
+        fn rebalance_policy(&self) -> RebalancePolicy {
+            RebalancePolicy::insight_changes_only()
+        }
+    }
+
     fn dt(year: i32, month: u32, day: u32) -> DateTime {
         let date = NaiveDate::from_ymd_opt(year, month, day).unwrap();
         DateTime::from(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap()))
@@ -1165,6 +1203,80 @@ mod tests {
         // Insight lifetime remains owned by InsightCollection/alpha emissions.
         assert!(framework.insights.has_active(&symbol, now));
         assert!(framework.pending_flat_targets.is_empty());
+    }
+
+    #[test]
+    fn later_directional_insight_supersedes_same_slice_flat_for_uw_reentry() {
+        let now = dt(2026, 1, 1);
+        let reentry_time = now + TimeSpan::ONE_MINUTE;
+        let symbol = Symbol::create_equity("UNIT", &Market::usa());
+        let source = "UWSweepAlphaModel";
+        let security = SecurityData {
+            symbol: symbol.clone(),
+            price: dec!(8),
+            bid: None,
+            ask: None,
+            volume: None,
+            vwap_price: None,
+            average_volume: None,
+            daily_std_dev: None,
+            end_time: Some(reentry_time),
+            lot_size: Decimal::ONE,
+            minimum_price_variation: dec!(0.01),
+            current_quantity: Decimal::ZERO,
+            open_order_quantity: Decimal::ZERO,
+        };
+        let securities = HashMap::from([(symbol.id.sid, security)]);
+        let prices = HashMap::from([(symbol.id.sid, dec!(8))]);
+        let context = ExecutionContext::new(reentry_time, &securities, &[], dec!(100000));
+
+        let mut framework = FrameworkState::new();
+        framework.pcm = Box::new(DirectionQuantityPcm);
+        framework.insights.add(
+            Insight::new(
+                symbol.clone(),
+                AlphaDir::Up,
+                TimeSpan::ONE_DAY,
+                None,
+                None,
+                source,
+            )
+            .with_generated_time_utc(now),
+        );
+
+        let flat = Insight::new(
+            symbol.clone(),
+            AlphaDir::Flat,
+            TimeSpan::ONE_MINUTE,
+            None,
+            None,
+            source,
+        );
+        let up = Insight::new(
+            symbol.clone(),
+            AlphaDir::Up,
+            TimeSpan::ONE_DAY,
+            None,
+            None,
+            source,
+        );
+        let orders = framework.run_pipeline_from_alpha(
+            &rlean_data::Slice::new(reentry_time),
+            vec![flat, up],
+            dec!(100000),
+            &prices,
+            &RiskContext::default(),
+            &context,
+        );
+
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].symbol, symbol);
+        assert_eq!(orders[0].quantity, dec!(10));
+        assert!(framework.pending_flat_targets.is_empty());
+        let active = framework.insights.latest_active_per_symbol(reentry_time);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].direction, AlphaDir::Up);
+        assert_eq!(active[0].source_model.as_ref(), source);
     }
 
     #[test]

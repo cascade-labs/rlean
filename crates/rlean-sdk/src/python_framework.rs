@@ -208,6 +208,7 @@ impl IPortfolioConstructionModel for PythonPortfolioConstructionModelAdapter {
             extract_targets(&result, portfolio_value, prices)
         })
         .unwrap_or_else(|error| {
+            Python::attach(|py| error.print(py));
             tracing::error!("Python PCM {} failed: {error}", self.name);
             Vec::new()
         })

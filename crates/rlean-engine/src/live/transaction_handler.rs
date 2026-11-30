@@ -20,7 +20,7 @@ use rlean_algorithm::portfolio::SecurityPortfolioManager;
 use rlean_algorithm::qc_algorithm::{AccountType, QcAlgorithm};
 use rlean_brokerages::{Brokerage, BrokerageOrderSubmission};
 use rlean_core::{DateTime, Price, Quantity};
-use rlean_orders::{Order, OrderEvent, OrderStatus, OrderType, TransactionManager};
+use rlean_orders::{Order, OrderEvent, OrderLegFill, OrderStatus, OrderType, TransactionManager};
 use rlean_statistics::{Trade, TradeBuilder};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -73,6 +73,16 @@ pub(crate) enum BrokerageEvent {
         fill_price: Price,
         cumulative_filled: Quantity,
         commission: Option<Price>,
+    },
+    /// Atomic multi-leg status. Parent execution state updates the order ticket;
+    /// each leg execution is settled independently into portfolio holdings.
+    ComboStatus {
+        order_id: i64,
+        status: OrderStatus,
+        fill_price: Price,
+        cumulative_filled: Quantity,
+        commission: Option<Price>,
+        leg_fills: Vec<OrderLegFill>,
     },
     /// Authoritative per-currency cash balances returned by the brokerage.
     CashSnapshot { cash_balances: Vec<(String, Price)> },
@@ -200,6 +210,7 @@ impl LiveCashSyncState {
 struct TrackedBrokerageOrder {
     status: Option<OrderStatus>,
     filled: Quantity,
+    combo_leg_fills: Vec<OrderLegFill>,
 }
 
 /// Live transaction handler that routes orders to a real brokerage.
@@ -218,6 +229,8 @@ pub struct LiveBrokerageRouter {
     /// Cumulative filled quantity already applied to the portfolio per order, so
     /// repeated pushed snapshots only apply the incremental delta.
     applied_filled: HashMap<i64, Quantity>,
+    /// Cumulative signed quantity already settled for each combo leg.
+    applied_combo_filled: HashMap<(i64, rlean_core::Symbol), Quantity>,
     /// Cumulative brokerage fees already applied per order. Brokerage updates are
     /// snapshots and may be repeated, so only the incremental fee is charged.
     applied_fees: HashMap<i64, Price>,
@@ -288,6 +301,7 @@ impl LiveBrokerageRouter {
             cancel_forwarded: std::collections::HashSet::new(),
             update_forwarded: std::collections::HashSet::new(),
             applied_filled: HashMap::new(),
+            applied_combo_filled: HashMap::new(),
             applied_fees: HashMap::new(),
             submit_backoff,
             submit_attempts: HashMap::new(),
@@ -760,6 +774,125 @@ impl LiveBrokerageRouter {
                     all_order_events,
                 );
             }
+            BrokerageEvent::ComboStatus {
+                order_id,
+                status,
+                fill_price,
+                cumulative_filled,
+                commission,
+                leg_fills,
+            } => {
+                let Some(order) = transactions.get_order(order_id) else {
+                    return;
+                };
+                if order.combo_legs.is_empty() {
+                    tracing::error!(
+                        "brokerage reported combo fills for non-combo engine order {order_id}"
+                    );
+                    return;
+                }
+                let leg_fills = match canonicalize_combo_leg_fills(&order, leg_fills) {
+                    Ok(leg_fills) => leg_fills,
+                    Err(message) => {
+                        tracing::error!(
+                            "brokerage reported an unknown leg for combo engine order {order_id}; refusing fill: {message}"
+                        );
+                        return;
+                    }
+                };
+                if order.status == status && !status.is_fill() {
+                    return;
+                }
+
+                let previously_applied = self
+                    .applied_filled
+                    .get(&order_id)
+                    .copied()
+                    .unwrap_or_default();
+                let parent_fill_delta = cumulative_filled - previously_applied;
+                let previously_applied_fee = self
+                    .applied_fees
+                    .get(&order_id)
+                    .copied()
+                    .unwrap_or_default();
+                let fee_delta = commission
+                    .map(|cumulative_fee| cumulative_fee - previously_applied_fee)
+                    .unwrap_or_default();
+
+                let mut changed = Vec::new();
+                for leg_fill in leg_fills {
+                    let key = (order_id, leg_fill.symbol.clone());
+                    let applied = self
+                        .applied_combo_filled
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_default();
+                    let delta = leg_fill.cumulative_filled_quantity - applied;
+                    if !delta.is_zero() {
+                        changed.push((key, leg_fill, delta));
+                    }
+                }
+
+                if status.is_fill() && !changed.is_empty() {
+                    let per_leg_fee = fee_delta / Decimal::from(changed.len() as u64);
+                    if let Some(portfolio) = portfolio {
+                        for (key, leg_fill, delta) in &changed {
+                            let multiplier = algorithm_manager
+                                .algorithm
+                                .contract_multiplier_for_symbol(&leg_fill.symbol);
+                            portfolio.apply_fill_with_multiplier(
+                                &leg_fill.symbol,
+                                leg_fill.average_fill_price,
+                                *delta,
+                                per_leg_fee,
+                                multiplier,
+                            );
+                            let mut leg_event = OrderEvent::new(
+                                order.id,
+                                leg_fill.symbol.clone(),
+                                DateTime::now(),
+                                status,
+                            );
+                            leg_event.direction =
+                                rlean_orders::OrderDirection::from_quantity(*delta);
+                            leg_event.fill_price = leg_fill.average_fill_price;
+                            leg_event.fill_quantity = *delta;
+                            leg_event.quantity = *delta;
+                            leg_event.order_fee = per_leg_fee;
+                            record_trade_fill(
+                                trade_builder,
+                                completed_trades,
+                                &leg_event,
+                                per_leg_fee,
+                            );
+                            self.applied_combo_filled
+                                .insert(key.clone(), leg_fill.cumulative_filled_quantity);
+                        }
+                    }
+                    self.cash_sync.record_fill(DateTime::now());
+                }
+
+                let mut parent_event =
+                    OrderEvent::new(order.id, order.symbol.clone(), DateTime::now(), status);
+                parent_event.apply_order_fields(&order);
+                parent_event.fill_price = fill_price;
+                parent_event.fill_quantity = parent_fill_delta;
+                parent_event.order_fee = fee_delta;
+                if !status.is_fill() {
+                    parent_event.message = status_message(status);
+                }
+                self.applied_filled.insert(order_id, cumulative_filled);
+                if let Some(cumulative_fee) = commission {
+                    self.applied_fees.insert(order_id, cumulative_fee);
+                }
+                self.emit(
+                    parent_event,
+                    algorithm_manager,
+                    services,
+                    transactions,
+                    all_order_events,
+                );
+            }
             BrokerageEvent::CashSnapshot { cash_balances } => {
                 let now = DateTime::now();
                 let cash = rlean_live::account_sync::settlement_cash(&cash_balances);
@@ -842,6 +975,53 @@ impl LiveBrokerageRouter {
             let _ = worker.join();
         }
     }
+}
+
+/// Match brokerage-reconstructed option contracts to the canonical symbols on
+/// the submitted engine order. Symbols normally compare by SID, but an external
+/// brokerage cannot round-trip that engine-local identifier. The OSI value is
+/// the stable contract identity at this boundary; after matching, retain the
+/// engine symbol so portfolio and transaction maps continue to use one SID.
+fn canonicalize_combo_leg_fills(
+    order: &Order,
+    leg_fills: Vec<OrderLegFill>,
+) -> Result<Vec<OrderLegFill>, String> {
+    let mut canonical = Vec::with_capacity(leg_fills.len());
+    for mut reported in leg_fills {
+        let Some(expected) = order.combo_legs.iter().find(|expected| {
+            expected.symbol == reported.symbol
+                || (expected.symbol.security_type().is_option_like()
+                    && reported.symbol.security_type().is_option_like()
+                    && expected
+                        .symbol
+                        .value()
+                        .eq_ignore_ascii_case(reported.symbol.value()))
+        }) else {
+            let expected = order
+                .combo_legs
+                .iter()
+                .map(|leg| {
+                    format!(
+                        "{}(sid={}, type={:?})",
+                        leg.symbol.value(),
+                        leg.symbol.sid(),
+                        leg.symbol.security_type()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "reported={}(sid={}, type={:?}); expected=[{}]",
+                reported.symbol.value(),
+                reported.symbol.sid(),
+                reported.symbol.security_type(),
+                expected
+            ));
+        };
+        reported.symbol = expected.symbol.clone();
+        canonical.push(reported);
+    }
+    Ok(canonical)
 }
 
 impl Drop for LiveBrokerageRouter {
@@ -970,23 +1150,37 @@ fn poll_account_orders(
         let entry = tracked.entry(engine_order_id).or_default();
         let status_changed = entry.status != Some(account_order.status);
         let fill_changed = account_order.filled_quantity != entry.filled;
-        if !status_changed && !fill_changed {
+        let combo_fill_changed = account_order.combo_leg_fills != entry.combo_leg_fills;
+        if !status_changed && !fill_changed && !combo_fill_changed {
             continue;
         }
         entry.status = Some(account_order.status);
         entry.filled = account_order.filled_quantity;
+        entry.combo_leg_fills = account_order.combo_leg_fills.clone();
 
-        let commission = None; // Brokerages that expose per-fill fees can set this later.
-        let _ = event_tx.send(BrokerageEvent::Status {
-            order_id: engine_order_id,
-            // Thread the brokerage-reported symbol through so the loop can verify
-            // it against the engine order before applying anything (issue #33).
-            symbol: account_order.symbol.clone(),
-            status: account_order.status,
-            fill_price: account_order.average_fill_price,
-            cumulative_filled: account_order.filled_quantity,
-            commission,
-        });
+        let commission = Some(account_order.brokerage_fee);
+        let event = if account_order.combo_legs.is_empty() {
+            BrokerageEvent::Status {
+                order_id: engine_order_id,
+                // Thread the brokerage-reported symbol through so the loop can verify
+                // it against the engine order before applying anything (issue #33).
+                symbol: account_order.symbol.clone(),
+                status: account_order.status,
+                fill_price: account_order.average_fill_price,
+                cumulative_filled: account_order.filled_quantity,
+                commission,
+            }
+        } else {
+            BrokerageEvent::ComboStatus {
+                order_id: engine_order_id,
+                status: account_order.status,
+                fill_price: account_order.average_fill_price,
+                cumulative_filled: account_order.filled_quantity,
+                commission,
+                leg_fills: account_order.combo_leg_fills.clone(),
+            }
+        };
+        let _ = event_tx.send(event);
     }
 }
 
@@ -1209,9 +1403,13 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::MockBrokerage;
     use super::*;
+    use chrono::NaiveDate;
     use rlean_algorithm::qc_algorithm::{AccountType, BrokerageName, QcAlgorithm};
     use rlean_brokerages::BrokerageHolding;
-    use rlean_core::{DateTime, Market, Resolution, Symbol};
+    use rlean_core::{
+        DateTime, Market, OptionRight, OptionStyle, Resolution, Symbol, SymbolOptionsExt,
+    };
+    use rlean_orders::OrderLeg;
     use rust_decimal_macros::dec;
 
     fn ny_time(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime {
@@ -1226,6 +1424,121 @@ mod tests {
 
     fn spy() -> Symbol {
         Symbol::create_equity("SPY", &Market::usa())
+    }
+
+    #[test]
+    fn combo_fill_uses_engine_symbol_when_broker_round_trip_changes_sid() {
+        let expiry = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
+        let spx = Symbol::create_index("SPX", &Market::usa());
+        let short = Symbol::create_index_option_osi_with_ticker(
+            spx.clone(),
+            "SPXW",
+            dec!(7755),
+            expiry,
+            OptionRight::Call,
+            OptionStyle::European,
+            &Market::usa(),
+        );
+        let long = Symbol::create_index_option_osi_with_ticker(
+            spx,
+            "SPXW",
+            dec!(7780),
+            expiry,
+            OptionRight::Call,
+            OptionStyle::European,
+            &Market::usa(),
+        );
+        let broker_short = short.with_sid(short.sid().wrapping_add(1));
+        let broker_long = long.with_sid(long.sid().wrapping_add(1));
+        assert_ne!(broker_short, short);
+        assert_eq!(broker_short.value(), short.value());
+
+        let mut order = Order::market(1, short.clone(), dec!(-7), DateTime::now(), "");
+        order.order_type = OrderType::ComboLimit;
+        order.combo_legs = vec![
+            OrderLeg::new(short.clone(), dec!(-1), 0),
+            OrderLeg::new(long.clone(), dec!(1), 1),
+        ];
+        let fills = canonicalize_combo_leg_fills(
+            &order,
+            vec![
+                OrderLegFill {
+                    symbol: broker_short,
+                    cumulative_filled_quantity: dec!(-7),
+                    average_fill_price: dec!(3.40),
+                },
+                OrderLegFill {
+                    symbol: broker_long,
+                    cumulative_filled_quantity: dec!(7),
+                    average_fill_price: dec!(0.45),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(fills[0].symbol, short);
+        assert_eq!(fills[1].symbol, long);
+    }
+
+    #[test]
+    fn combo_contract_matching_handles_call_and_put_entries_and_exits() {
+        for right in [OptionRight::Call, OptionRight::Put] {
+            let short = Symbol::create_index_option_osi_with_ticker(
+                Symbol::create_index("SPX", &Market::usa()),
+                "SPXW",
+                dec!(7700),
+                NaiveDate::from_ymd_opt(2026, 9, 8).unwrap(),
+                right,
+                OptionStyle::European,
+                &Market::usa(),
+            );
+            let long_strike = if right == OptionRight::Call {
+                dec!(7725)
+            } else {
+                dec!(7675)
+            };
+            let long = Symbol::create_index_option_osi_with_ticker(
+                Symbol::create_index("SPX", &Market::usa()),
+                "SPXW",
+                long_strike,
+                NaiveDate::from_ymd_opt(2026, 9, 8).unwrap(),
+                right,
+                OptionStyle::European,
+                &Market::usa(),
+            );
+            for sign in [dec!(-1), dec!(1)] {
+                let mut order =
+                    Order::market(1, short.clone(), sign * dec!(8), DateTime::now(), "");
+                order.combo_legs = vec![
+                    OrderLeg::new(short.clone(), sign, 0),
+                    OrderLeg::new(long.clone(), -sign, 1),
+                ];
+                let reports = vec![
+                    OrderLegFill {
+                        symbol: short.with_sid(short.sid().wrapping_add(1)),
+                        cumulative_filled_quantity: sign * dec!(8),
+                        average_fill_price: dec!(4.80),
+                    },
+                    OrderLegFill {
+                        symbol: long.with_sid(long.sid().wrapping_add(1)),
+                        cumulative_filled_quantity: -sign * dec!(8),
+                        average_fill_price: dec!(0.70),
+                    },
+                ];
+                let fills = canonicalize_combo_leg_fills(&order, reports).unwrap();
+                assert_eq!(fills[0].symbol, short);
+                assert_eq!(fills[1].symbol, long);
+                assert_eq!(fills[0].cumulative_filled_quantity, sign * dec!(8));
+                assert_eq!(fills[1].cumulative_filled_quantity, -sign * dec!(8));
+                assert_eq!(fills[0].average_fill_price, dec!(4.80));
+                let unknown = OrderLegFill {
+                    symbol: spy(),
+                    cumulative_filled_quantity: dec!(8),
+                    average_fill_price: dec!(1),
+                };
+                assert!(canonicalize_combo_leg_fills(&order, vec![unknown]).is_err());
+            }
+        }
     }
 
     #[test]

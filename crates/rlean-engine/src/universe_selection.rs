@@ -5,6 +5,7 @@
 // Python universe binding. Language bindings only invoke the user selector and
 // pass the resulting symbol set into [`UniverseMembership::diff`].
 
+use chrono::Datelike;
 use rlean_core::{Resolution, Symbol};
 use rlean_sdk::universe::{DateRule, ScheduledUniverseDescriptor, TimeRule};
 use std::collections::HashMap;
@@ -170,8 +171,25 @@ pub fn should_trigger_scheduled(
     resolution: Resolution,
 ) -> bool {
     let dt = ns_to_utc_datetime(utc_ns);
-    match descriptor.date_rule {
+    match &descriptor.date_rule {
         DateRule::EveryDay => {}
+        DateRule::WeekStart if dt.weekday() == chrono::Weekday::Mon => {}
+        DateRule::WeekStart => return false,
+        DateRule::WeekEnd {
+            symbol,
+            days_offset,
+        } => {
+            let rule = rlean_scheduling::DateRule::WeekEnd {
+                symbol: symbol.clone(),
+                days_offset: *days_offset,
+            };
+            if !rule.applies_on_with_market_hours(
+                dt.date_naive(),
+                rlean_core::MarketHoursDatabase::global().as_ref(),
+            ) {
+                return false;
+            }
+        }
     }
     match &descriptor.time_rule {
         TimeRule::EveryResolution => resolution == descriptor.trigger_resolution,
@@ -180,6 +198,7 @@ pub fn should_trigger_scheduled(
             let open = market_open_time(*minutes_after_open);
             dt.time().hour() == open.hour() && dt.time().minute() == open.minute()
         }
+        TimeRule::AfterMarketOpenForSymbol { .. } => false,
         TimeRule::BeforeMarketClose { .. } => false,
     }
 }
@@ -217,6 +236,7 @@ fn trigger_time_for_date(
             market_open_time(*minutes_after_open),
         )),
         TimeRule::EveryResolution => date.and_hms_opt(0, 0, 0),
+        TimeRule::AfterMarketOpenForSymbol { .. } => None,
         TimeRule::BeforeMarketClose { .. } => None,
     }
 }

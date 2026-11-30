@@ -9,6 +9,10 @@ pub enum TimeRule {
     AfterMarketOpen {
         minutes_after_open: i64,
     },
+    AfterMarketOpenForSymbol {
+        symbol: Symbol,
+        minutes_after_open: i64,
+    },
     BeforeMarketClose {
         symbol: Symbol,
         minutes_before_close: i64,
@@ -37,6 +41,13 @@ impl TimeRules {
 
     pub fn after_market_open(offset_minutes: i64) -> TimeRule {
         TimeRule::AfterMarketOpen {
+            minutes_after_open: offset_minutes,
+        }
+    }
+
+    pub fn after_market_open_for_symbol(symbol: Symbol, offset_minutes: i64) -> TimeRule {
+        TimeRule::AfterMarketOpenForSymbol {
+            symbol,
             minutes_after_open: offset_minutes,
         }
     }

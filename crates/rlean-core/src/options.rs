@@ -135,9 +135,29 @@ pub trait SymbolOptionsExt {
         market: &Market,
     ) -> Symbol;
 
+    /// Create an index option whose listed contract root differs from its
+    /// priced underlying (for example SPXW contracts priced from SPX).
+    fn create_index_option_osi_with_ticker(
+        underlying: Symbol,
+        option_ticker: &str,
+        strike: Decimal,
+        expiry: NaiveDate,
+        right: OptionRight,
+        style: OptionStyle,
+        market: &Market,
+    ) -> Symbol;
+
     /// Create a canonical (chain-level) option symbol — no specific strike/expiry.
     /// The value is `?{underlying_ticker}`, mirroring LEAN's canonical option convention.
     fn create_canonical_option(underlying: &Symbol, market: &Market) -> Symbol;
+
+    /// Create a canonical chain whose contract root differs from the priced
+    /// underlying (for example SPXW contracts on the SPX index).
+    fn create_canonical_option_with_ticker(
+        underlying: &Symbol,
+        option_ticker: &str,
+        market: &Market,
+    ) -> Symbol;
 
     /// Returns `true` if this symbol represents any option (vanilla, index, future).
     fn is_option(&self) -> bool;
@@ -199,13 +219,45 @@ impl SymbolOptionsExt for Symbol {
         Symbol::from_parts(id, osi.clone(), osi, Some(underlying))
     }
 
+    fn create_index_option_osi_with_ticker(
+        underlying: Symbol,
+        option_ticker: &str,
+        strike: Decimal,
+        expiry: NaiveDate,
+        right: OptionRight,
+        style: OptionStyle,
+        market: &Market,
+    ) -> Symbol {
+        use crate::symbol::SecurityIdentifier;
+
+        let id = SecurityIdentifier::generate_index_option(
+            &underlying.permtick,
+            market,
+            expiry,
+            strike,
+            right,
+            style,
+        );
+        let root = option_ticker.trim().to_ascii_uppercase();
+        let osi = format_option_ticker(&root, strike, expiry, right);
+        Symbol::from_parts(id, osi.clone(), osi, Some(underlying))
+    }
+
     fn create_canonical_option(underlying: &Symbol, market: &Market) -> Symbol {
+        Self::create_canonical_option_with_ticker(underlying, &underlying.permtick, market)
+    }
+
+    fn create_canonical_option_with_ticker(
+        underlying: &Symbol,
+        option_ticker: &str,
+        market: &Market,
+    ) -> Symbol {
         use crate::symbol::SecurityIdentifier;
 
         // Canonical option: value = "?{TICKER}", no strike/expiry.
         // The SecurityIdentifier uses the underlying ticker with Option type but
         // no expiry/strike/right/style so it hashes differently from any specific contract.
-        let canonical_ticker = format!("?{}", underlying.permtick);
+        let canonical_ticker = format!("?{}", option_ticker.trim().to_ascii_uppercase());
         let id = SecurityIdentifier::generate_option(
             &canonical_ticker,
             market,
@@ -253,5 +305,31 @@ impl SymbolOptionsExt for Symbol {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SecurityType;
+
+    #[test]
+    fn spxw_contract_keeps_spx_underlying_and_index_option_identity() {
+        let spx = Symbol::create_index("SPX", &Market::usa());
+        let expiry = NaiveDate::from_ymd_opt(2026, 8, 28).unwrap();
+        let contract = Symbol::create_index_option_osi_with_ticker(
+            spx,
+            "SPXW",
+            Decimal::new(6500, 0),
+            expiry,
+            OptionRight::Call,
+            OptionStyle::European,
+            &Market::usa(),
+        );
+
+        assert_eq!(contract.security_type(), SecurityType::IndexOption);
+        assert!(contract.value.starts_with("SPXW"));
+        assert_eq!(contract.underlying().unwrap().permtick(), "SPX");
+        assert_eq!(contract.id.option_style, Some(OptionStyle::European));
     }
 }

@@ -687,9 +687,22 @@ impl MassiveHistoricalDataProvider {
                     }
                 },
                 Ok(response)
-                    if (response.status() == StatusCode::TOO_MANY_REQUESTS
-                        || response.status().is_server_error())
-                        && attempt < MAX_RETRIES => {}
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS
+                        && attempt < MAX_RETRIES =>
+                {
+                    // A per-minute quota cannot recover during the normal
+                    // sub-second transport backoff. Respect Retry-After when
+                    // available and otherwise wait a full quota window.
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(60);
+                    delay = Duration::from_secs(retry_after.max(1));
+                    tracing::warn!(attempt, retry_after_seconds = retry_after, "Massive rate limit reached; waiting before retry");
+                }
+                Ok(response) if response.status().is_server_error() && attempt < MAX_RETRIES => {}
                 Ok(response) => {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();

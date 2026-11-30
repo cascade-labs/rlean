@@ -111,7 +111,10 @@ impl ThetaDataHistoricalDataProvider {
         let symbol = &request.configuration.symbol;
         match symbol.security_type() {
             SecurityType::Equity => self.stock_trade_bars(request).await,
-            SecurityType::Option => self.option_trade_bars(request).await,
+            SecurityType::Index => self.index_trade_bars(request).await,
+            SecurityType::Option | SecurityType::IndexOption => {
+                self.option_trade_bars(request).await
+            }
             other => bail!("ThetaData does not support {other:?} TradeBars"),
         }
     }
@@ -120,7 +123,9 @@ impl ThetaDataHistoricalDataProvider {
         let symbol = &request.configuration.symbol;
         match symbol.security_type() {
             SecurityType::Equity => self.stock_quote_bars(request).await,
-            SecurityType::Option => self.option_quote_bars(request).await,
+            SecurityType::Option | SecurityType::IndexOption => {
+                self.option_quote_bars(request).await
+            }
             other => bail!("ThetaData does not support {other:?} QuoteBars"),
         }
     }
@@ -129,7 +134,7 @@ impl ThetaDataHistoricalDataProvider {
         let symbol = &request.configuration.symbol;
         match symbol.security_type() {
             SecurityType::Equity => self.stock_ticks(request).await,
-            SecurityType::Option => self.option_ticks(request).await,
+            SecurityType::Option | SecurityType::IndexOption => self.option_ticks(request).await,
             other => bail!("ThetaData does not support {other:?} ticks"),
         }
     }
@@ -188,6 +193,55 @@ impl ThetaDataHistoricalDataProvider {
         rows.sort_by_key(|row| row.end_time);
         rows.dedup_by_key(|row| row.end_time);
         Ok(rows)
+    }
+
+    async fn index_trade_bars(&self, request: &HistoryRequest) -> Result<Vec<TradeBar>> {
+        let ticker = request.configuration.symbol.permtick().to_ascii_uppercase();
+        let (start, end) = request_dates(request, self.config.start_date)?;
+        if start > end {
+            return Ok(Vec::new());
+        }
+        let daily = request.configuration.resolution == Resolution::Daily;
+        let (interval, period) = if daily {
+            ("1m", TimeSpan::from_secs(60))
+        } else {
+            bar_resolution(request.configuration.resolution)?
+        };
+        let mut bars = Vec::new();
+        for date in dates(start, end) {
+            if session_bounds(request, date).is_none() {
+                continue;
+            }
+            let url = self.url(
+                "/v3/index/history/ohlc",
+                &[
+                    ("symbol", ticker.clone()),
+                    ("start_date", vendor_date(date)),
+                    ("end_date", vendor_date(date)),
+                    ("interval", interval.to_string()),
+                    ("format", "ndjson".to_string()),
+                ],
+            )?;
+            let mut day = self
+                .get_ndjson(url)
+                .await?
+                .iter()
+                .filter_map(parse_ohlc)
+                .filter_map(|row| intraday_trade_bar(request, row, period).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            day.sort_by_key(|bar| bar.time);
+            day.dedup_by_key(|bar| bar.time);
+            if daily {
+                if let Some(bar) = aggregate_daily_trade_bars(request, date, &day)? {
+                    bars.push(bar);
+                }
+            } else {
+                bars.extend(day);
+            }
+        }
+        bars.sort_by_key(|row| row.end_time);
+        bars.dedup_by_key(|row| row.end_time);
+        Ok(bars)
     }
 
     async fn stock_quote_bars(&self, request: &HistoryRequest) -> Result<Vec<QuoteBar>> {
@@ -449,6 +503,11 @@ impl ThetaDataHistoricalDataProvider {
             .as_deref()
             .cloned()
             .unwrap_or_else(|| Symbol::create_equity(&metadata.underlying_ticker, &Market::usa()));
+        let is_index_option = underlying.security_type() == SecurityType::Index;
+        let contract_root = metadata
+            .canonical_permtick
+            .trim_start_matches('?')
+            .to_ascii_uppercase();
         let exchange_hours = MarketHoursDatabase::global().exchange_hours(&underlying);
         let (start, end) = request_dates(request, self.config.start_date)?;
         if start > end {
@@ -507,18 +566,34 @@ impl ThetaDataHistoricalDataProvider {
                 else {
                     continue;
                 };
-                let option = Symbol::create_option_osi(
-                    underlying.clone(),
-                    strike,
-                    expiration,
-                    right,
-                    OptionStyle::American,
-                    &Market::usa(),
-                );
+                let option = if is_index_option {
+                    Symbol::create_index_option_osi_with_ticker(
+                        underlying.clone(),
+                        &contract_root,
+                        strike,
+                        expiration,
+                        right,
+                        OptionStyle::European,
+                        &Market::usa(),
+                    )
+                } else {
+                    Symbol::create_option_osi(
+                        underlying.clone(),
+                        strike,
+                        expiration,
+                        right,
+                        OptionStyle::American,
+                        &Market::usa(),
+                    )
+                };
                 contracts.push(OptionUniverseRow {
                     date,
                     market: request.configuration.symbol.market().as_str().to_string(),
-                    security_type: "Option".to_string(),
+                    security_type: if is_index_option {
+                        "IndexOption".to_string()
+                    } else {
+                        "Option".to_string()
+                    },
                     symbol_sid: option.id.to_string(),
                     symbol_value: option.value.to_string(),
                     underlying_sid: Some(underlying.id.to_string()),
@@ -553,32 +628,69 @@ impl ThetaDataHistoricalDataProvider {
             // intentionally carry no underlying price, so hydrate the
             // canonical underlying row from the source session before this
             // universe can be cached or selected.
-            let eod_url = self.url(
-                "/v3/stock/history/eod",
-                &[
-                    ("symbol", metadata.underlying_ticker.to_ascii_uppercase()),
-                    ("start_date", vendor_date(date)),
-                    ("end_date", vendor_date(date)),
-                    ("venue", "utp_cta".to_string()),
-                    ("format", "ndjson".to_string()),
-                ],
-            )?;
-            let underlying_eod = self
-                .get_ndjson(eod_url)
-                .await?
-                .iter()
-                .filter_map(parse_eod)
-                .find(|row| row.date == date)
-                .with_context(|| {
+            let underlying_eod = if is_index_option {
+                let url = self.url(
+                    "/v3/index/history/ohlc",
+                    &[
+                        ("symbol", metadata.underlying_ticker.to_ascii_uppercase()),
+                        ("start_date", vendor_date(date)),
+                        ("end_date", vendor_date(date)),
+                        ("interval", "1m".to_string()),
+                        ("format", "ndjson".to_string()),
+                    ],
+                )?;
+                let rows = self
+                    .get_ndjson(url)
+                    .await?
+                    .iter()
+                    .filter_map(parse_ohlc)
+                    .collect::<Vec<_>>();
+                let first = rows.first().with_context(|| {
                     format!(
-                        "ThetaData has no valid underlying EOD OHLC for {} on {date}",
+                        "ThetaData has no valid underlying index OHLC for {} on {date}",
                         metadata.underlying_ticker
                     )
                 })?;
+                let last = rows.last().expect("non-empty index OHLC");
+                EodRow {
+                    date,
+                    open: first.open,
+                    high: rows.iter().map(|row| row.high).fold(f64::MIN, f64::max),
+                    low: rows.iter().map(|row| row.low).fold(f64::MAX, f64::min),
+                    close: last.close,
+                    volume: rows.iter().map(|row| row.volume).sum(),
+                }
+            } else {
+                let url = self.url(
+                    "/v3/stock/history/eod",
+                    &[
+                        ("symbol", metadata.underlying_ticker.to_ascii_uppercase()),
+                        ("start_date", vendor_date(date)),
+                        ("end_date", vendor_date(date)),
+                        ("venue", "utp_cta".to_string()),
+                        ("format", "ndjson".to_string()),
+                    ],
+                )?;
+                self.get_ndjson(url)
+                    .await?
+                    .iter()
+                    .filter_map(parse_eod)
+                    .find(|row| row.date == date)
+                    .with_context(|| {
+                        format!(
+                            "ThetaData has no valid underlying EOD OHLC for {} on {date}",
+                            metadata.underlying_ticker
+                        )
+                    })?
+            };
             output.push(OptionUniverseRow {
                 date,
                 market: request.configuration.symbol.market().as_str().to_string(),
-                security_type: "Equity".to_string(),
+                security_type: if is_index_option {
+                    "Index".to_string()
+                } else {
+                    "Equity".to_string()
+                },
                 symbol_sid: underlying.id.to_string(),
                 symbol_value: metadata.underlying_ticker.clone(),
                 underlying_sid: None,
@@ -717,13 +829,19 @@ impl HistoricalDataProvider for ThetaDataHistoricalDataProvider {
 
     fn supports(&self, request: &HistoryRequest) -> bool {
         if request.configuration.option_chain.is_some() {
-            return request.configuration.symbol.security_type() == SecurityType::Option;
+            return matches!(
+                request.configuration.symbol.security_type(),
+                SecurityType::Option | SecurityType::IndexOption
+            );
         }
         request.configuration.data_kind == SubscriptionDataKind::Market
             && request.configuration.symbol.market() == &Market::usa()
             && matches!(
                 request.configuration.symbol.security_type(),
-                SecurityType::Equity | SecurityType::Option
+                SecurityType::Equity
+                    | SecurityType::Index
+                    | SecurityType::Option
+                    | SecurityType::IndexOption
             )
             && matches!(
                 request.configuration.tick_type,

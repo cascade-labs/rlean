@@ -6,7 +6,16 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Native providers that may store credentials under `providers` in ~/.rlean/config.
-pub const KNOWN_PROVIDERS: &[&str] = &["thetadata", "massive", "tradier", "fred", "unusual_whales"];
+pub const KNOWN_PROVIDERS: &[&str] = &[
+    "thetadata",
+    "massive",
+    "tradier",
+    "fred",
+    "unusual_whales",
+    "quantconnect",
+    "keenable",
+    "typesafe",
+];
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -392,6 +401,8 @@ mod tests {
         assert!(ensure_known_provider("massive").is_ok());
         assert!(ensure_known_provider("tradier").is_ok());
         assert!(ensure_known_provider("fred").is_ok());
+        assert!(ensure_known_provider("keenable").is_ok());
+        assert!(ensure_known_provider("typesafe").is_ok());
         assert!(ensure_known_provider("fidelity").is_err());
     }
 

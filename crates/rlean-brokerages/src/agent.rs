@@ -12,12 +12,12 @@ use crate::{Brokerage, BrokerageHolding, BrokerageOrderSubmission};
 
 /// Configuration for the language-neutral HTTP execution brokerage contract.
 #[derive(Debug, Clone)]
-pub struct HttpBrokerageConfig {
+pub struct AgentBrokerageConfig {
     pub base_url: String,
     pub account_id: Option<String>,
 }
 
-impl HttpBrokerageConfig {
+impl AgentBrokerageConfig {
     pub fn new(base_url: impl Into<String>, account_id: Option<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -26,54 +26,87 @@ impl HttpBrokerageConfig {
     }
 }
 
-/// Execution brokerage backed by the documented rlean HTTP brokerage API.
-pub struct HttpBrokerage {
-    config: HttpBrokerageConfig,
+/// Broker-neutral execution adapter for an external agent over HTTP.
+pub struct AgentBrokerage {
+    config: AgentBrokerageConfig,
     client: Client,
     metadata: BrokerageMetadata,
     connected: bool,
 }
 
-impl HttpBrokerage {
-    pub fn new(config: HttpBrokerageConfig) -> Result<Self> {
+impl AgentBrokerage {
+    pub fn new(config: AgentBrokerageConfig) -> Result<Self> {
+        blocking_http(move || Self::new_blocking(config))
+    }
+
+    fn new_blocking(config: AgentBrokerageConfig) -> Result<Self> {
         let base_url = config.base_url.trim_end_matches('/');
         if base_url.is_empty() {
             bail!("HTTP brokerage URL cannot be empty");
         }
         reqwest::Url::parse(base_url).context("parse HTTP brokerage URL")?;
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .build()?;
-        let metadata = decode::<BrokerageMetadata>(
-            checked(
-                client.get(format!("{base_url}/brokerage")).send()?,
-                "metadata",
-            )?,
-            "metadata",
-        )?;
+        let (metadata, client) = loop {
+            // Startup may outlive an agent restart. A fresh client per metadata
+            // attempt discards transport state from the unavailable service.
+            let client = agent_client()?;
+            let result = client.get(format!("{base_url}/brokerage")).send()
+                .map_err(anyhow::Error::from)
+                .and_then(|response| checked(response, "metadata"));
+            match result {
+                Ok(response) => break (decode::<BrokerageMetadata>(response, "metadata")?, client),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "Waiting for external brokerage agent; algorithm has not started");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        };
         if metadata.name.trim().is_empty() || metadata.brokerage_model.trim().is_empty() {
             bail!("HTTP brokerage metadata requires name and brokerage_model");
         }
-        Ok(Self {
-            config: HttpBrokerageConfig {
+        let mut broker = Self {
+            config: AgentBrokerageConfig {
                 base_url: base_url.to_owned(),
                 ..config
             },
             client,
             metadata,
             connected: false,
-        })
+        };
+        broker.wait_until_ready()?;
+        Ok(broker)
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let response = self
-            .client
-            .get(self.url(path))
-            .query(&self.account_query())
-            .send()?;
-        decode(checked(response, path)?, path)
+    fn wait_until_ready(&mut self) -> Result<()> {
+        blocking_http(|| self.wait_until_ready_blocking())
+    }
+
+    fn wait_until_ready_blocking(&mut self) -> Result<()> {
+        loop {
+            let result = self.client.get(self.url("/ready"))
+                .query(&self.account_query()).send()
+                .map_err(anyhow::Error::from)
+                .and_then(|response| checked(response, "readiness"));
+            match result {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    let reset_transport = error.downcast_ref::<reqwest::Error>().is_some();
+                    if reset_transport {
+                        self.client = agent_client()?;
+                    }
+                    tracing::warn!(error = %format!("{error:#}"), reset_transport,
+                        "Waiting for brokerage agent account readiness; trading is blocked");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    fn get<T: DeserializeOwned + Send>(&self, path: &str) -> Result<T> {
+        blocking_http(|| {
+            let response = self.client.get(self.url(path))
+                .query(&self.account_query()).send()?;
+            decode(checked(response, path)?, path)
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -93,6 +126,10 @@ impl HttpBrokerage {
     }
 
     fn submit(&self, order: &Order) -> Result<BrokerageOrderSubmission> {
+        blocking_http(|| self.submit_blocking(order))
+    }
+
+    fn submit_blocking(&self, order: &Order) -> Result<BrokerageOrderSubmission> {
         let order_type = match order.order_type {
             OrderType::Market => "market",
             OrderType::Limit => "limit",
@@ -102,6 +139,18 @@ impl HttpBrokerage {
             TimeInForce::Day => "day",
             TimeInForce::GoodTilCanceled => "gtc",
             ref other => bail!("HTTP brokerage does not support {other:?} time in force"),
+        };
+        // Translate a market order to the brokerage's native duration. Limit
+        // order duration is an execution instruction and remains unchanged.
+        let time_in_force = if order.order_type == OrderType::Market {
+            match self.metadata.market_order_time_in_force.as_deref() {
+                Some("day") => "day",
+                Some("gtc") => "gtc",
+                None => time_in_force,
+                Some(other) => bail!("Unsupported broker market-order duration: {other}"),
+            }
+        } else {
+            time_in_force
         };
         if order.quantity.is_zero() {
             bail!("HTTP brokerage order quantity cannot be zero");
@@ -118,6 +167,7 @@ impl HttpBrokerage {
             time_in_force,
             limit_price: order.limit_price,
             account_number: self.config.account_id.as_deref(),
+            client_order_id: format!("{}:{}", order.created_time, order.id),
         };
         let response = checked(
             self.client.post(self.url("/order")).json(&request).send()?,
@@ -128,6 +178,10 @@ impl HttpBrokerage {
     }
 
     fn cancel(&self, order: &Order) -> Result<()> {
+        blocking_http(|| self.cancel_blocking(order))
+    }
+
+    fn cancel_blocking(&self, order: &Order) -> Result<()> {
         let order_id = order
             .brokerage_id
             .first()
@@ -147,7 +201,7 @@ impl HttpBrokerage {
     }
 }
 
-impl Brokerage for HttpBrokerage {
+impl Brokerage for AgentBrokerage {
     fn name(&self) -> &str {
         &self.metadata.name
     }
@@ -161,12 +215,7 @@ impl Brokerage for HttpBrokerage {
     }
 
     fn connect(&mut self) -> rlean_core::Result<()> {
-        let response = self
-            .client
-            .get(self.url("/ready"))
-            .send()
-            .context("HTTP brokerage readiness request")?;
-        checked(response, "readiness")?;
+        self.wait_until_ready()?;
         self.connected = true;
         Ok(())
     }
@@ -252,6 +301,27 @@ impl Brokerage for HttpBrokerage {
                 Vec::new()
             })
     }
+}
+
+/// The brokerage trait is synchronous, including when called by the async live
+/// runner. Reqwest's blocking API must execute outside Tokio's runtime context:
+/// long retry loops otherwise exhaust its cooperative budget (and debug builds
+/// reject blocking runtime creation outright). Return decoded values only, so
+/// response-body polling also stays on the ordinary worker thread.
+fn blocking_http<T: Send>(operation: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return operation();
+    }
+    std::thread::scope(|scope| scope.spawn(operation).join())
+        .map_err(|_| anyhow::anyhow!("External agent HTTP worker panicked"))?
+}
+
+fn agent_client() -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(4)
+        .build()?)
 }
 
 fn checked(response: Response, operation: &str) -> Result<Response> {
@@ -351,10 +421,13 @@ fn order_status(value: &str) -> OrderStatus {
 struct BrokerageMetadata {
     name: String,
     brokerage_model: String,
+    #[serde(default)]
+    market_order_time_in_force: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct PlaceOrderRequest<'a> {
+    client_order_id: String,
     symbol: String,
     quantity: Decimal,
     action: &'a str,
@@ -408,6 +481,60 @@ struct CashBalance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_preserve_client_order_identity_over_http() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut identities = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                identities.push((request["client_order_id"].as_str().unwrap().to_owned(),
+                                 request["time_in_force"].as_str().unwrap().to_owned()));
+                let response = r#"{"success":true,"message":"Queued at gateway","order":{"order_id":"agent-123","symbol":"SPY","side":"buy","order_type":"market","time_in_force":"day","state":"submitted","quantity":1,"filled_quantity":0,"limit_price":null,"average_price":null,"updated_at":null}}"#;
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+            }
+            identities
+        });
+        let broker = AgentBrokerage {
+            config: AgentBrokerageConfig::new(format!("http://{address}"), Some("account".into())),
+            client: Client::builder().timeout(Duration::from_secs(5)).build().unwrap(),
+            metadata: BrokerageMetadata { name: "test".into(), brokerage_model: "test".into(),
+                                          market_order_time_in_force: Some("day".into()) },
+            connected: true,
+        };
+        let mut order = Order::market(7, Symbol::create_equity("SPY", &Market::usa()), Decimal::ONE, DateTime::now(), "");
+        broker.submit(&order).unwrap();
+        order.time = DateTime::now();
+        broker.submit(&order).unwrap();
+        order.id = 8;
+        order.order_type = OrderType::Limit;
+        order.limit_price = Some(Decimal::from(100));
+        broker.submit(&order).unwrap();
+        let identities = server.join().unwrap();
+        assert_eq!(identities[0].0, identities[1].0);
+        assert_ne!(identities[0].0, identities[2].0);
+        assert_eq!((&identities[0].1, &identities[1].1, &identities[2].1),
+                   (&"day".to_string(), &"day".to_string(), &"gtc".to_string()));
+    }
 
     #[test]
     fn structured_order_rejection_is_terminal() {
@@ -467,4 +594,80 @@ mod tests {
         assert_eq!(stable_order_id("abc"), stable_order_id("abc"));
         assert_ne!(stable_order_id("abc"), stable_order_id("def"));
     }
+    #[test]
+    fn agent_recovers_from_http_and_transport_failures_for_the_selected_account() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                requests.push(request);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() { break; }
+                }
+                // Lose the connection once during each startup phase, as can
+                // happen when the external service is replaced.
+                if index == 0 || index == 3 { continue; }
+                let (status, body) = match index {
+                    1 | 4 => ("503 Service Unavailable", "{}"),
+                    2 => ("200 OK", r#"{"name":"External Agent","brokerage_model":"Fidelity"}"#),
+                    _ => ("200 OK", "{}"),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        let broker = AgentBrokerage::new(AgentBrokerageConfig::new(
+            format!("http://{address}"), Some("test-account".into())
+        )).unwrap();
+        assert!(!broker.connected);
+        let requests = server.join().unwrap();
+        assert!(requests[..3].iter().all(|request| request.starts_with("GET /brokerage ")));
+        assert!(requests[3..].iter().all(|request| request.starts_with("GET /ready?account_number=test-account ")));
+    }
+
+    #[test]
+    fn synchronous_agent_http_works_inside_tokio_beyond_its_cooperative_budget() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let count = 180;
+        let server = std::thread::spawn(move || {
+            for index in 0..count + 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() { break; }
+                }
+                let body = match index {
+                    0 => r#"{"name":"External Agent","brokerage_model":"Fidelity"}"#,
+                    1 => "{}",
+                    _ => r#"[{"currency":"USD","amount":123}]"#,
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let broker = AgentBrokerage::new(AgentBrokerageConfig::new(
+                format!("http://{address}"), Some("test-account".into()),
+            )).unwrap();
+            for _ in 0..count {
+                assert_eq!(broker.get_cash_balance(), vec![("USD".into(), Decimal::from(123))]);
+            }
+        });
+        server.join().unwrap();
+    }
+
 }

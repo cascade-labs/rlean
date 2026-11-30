@@ -22,13 +22,19 @@ const RSYNC_EXCLUDES: &[&str] = &["backtests/", "live/", "__pycache__/", ".git/"
 pub(crate) struct DeployOptions {
     pub brokerage: String,
     pub live_data_feed: String,
+    pub data_provider_historical: String,
 }
 
 impl DeployOptions {
-    pub(crate) fn from_cli(brokerage: String, live_data_feed: String) -> Self {
+    pub(crate) fn from_cli(
+        brokerage: String,
+        live_data_feed: String,
+        data_provider_historical: String,
+    ) -> Self {
         Self {
             brokerage,
             live_data_feed,
+            data_provider_historical,
         }
     }
 }
@@ -101,10 +107,12 @@ pub(crate) fn node_paths(node_home: &str, strategy_name: &str) -> NodePaths {
 pub(crate) fn remote_launch_command(paths: &NodePaths, opts: &DeployOptions) -> String {
     format!(
         "cd {strategy} && rlean live --pull {main} \
+         --data-provider-historical {historical} \
          --live-data-feed {feed} \
          --brokerage {brok}",
         strategy = shell_single_quote(&paths.strategy_dir),
         main = shell_single_quote(&paths.main_py),
+        historical = shell_single_quote(&opts.data_provider_historical),
         feed = shell_single_quote(&opts.live_data_feed),
         brok = shell_single_quote(&opts.brokerage),
     )
@@ -522,6 +530,7 @@ mod tests {
         let opts = DeployOptions {
             brokerage: "tradier".to_string(),
             live_data_feed: "tradier".to_string(),
+            data_provider_historical: "thetadata".to_string(),
         };
         let cmd = remote_launch_command(&p, &opts);
         // The node's own launcher pulls the image, owns detachment via Docker,
@@ -533,7 +542,7 @@ mod tests {
         assert!(cmd.contains(" '/home/opc/rlean-cloud/workspace/uw_control/main.py'"));
         assert!(cmd.contains("--brokerage 'tradier'"));
         assert!(cmd.contains("--live-data-feed 'tradier'"));
-        assert!(!cmd.contains("--data-provider"));
+        assert!(cmd.contains("--data-provider-historical 'thetadata'"));
         assert!(!cmd.contains("--data "));
     }
 
@@ -543,11 +552,13 @@ mod tests {
         let opts = DeployOptions {
             brokerage: "tradier;reboot".to_string(),
             live_data_feed: "tradier$(id)".to_string(),
+            data_provider_historical: "thetadata$(id)".to_string(),
         };
         let cmd = remote_launch_command(&p, &opts);
         assert!(cmd.contains("cd '/home/opc/rlean-cloud/workspace/evil;id'"));
         assert!(cmd.contains("--brokerage 'tradier;reboot'"));
         assert!(cmd.contains("--live-data-feed 'tradier$(id)'"));
+        assert!(cmd.contains("--data-provider-historical 'thetadata$(id)'"));
         // Metacharacters must not appear outside quotes as shell syntax.
         assert!(!cmd.contains("cd /home/opc/rlean-cloud/workspace/evil;id &&"));
     }
@@ -592,9 +603,14 @@ mod tests {
 
     #[test]
     fn deploy_options_apply_uw_defaults() {
-        let opts = DeployOptions::from_cli("tradier".to_string(), "tradier".to_string());
+        let opts = DeployOptions::from_cli(
+            "tradier".to_string(),
+            "tradier".to_string(),
+            "thetadata".to_string(),
+        );
         assert_eq!(opts.brokerage, "tradier");
         assert_eq!(opts.live_data_feed, "tradier");
+        assert_eq!(opts.data_provider_historical, "thetadata");
     }
 
     #[test]
@@ -612,7 +628,11 @@ mod tests {
         };
         let now = Utc.with_ymd_and_hms(2026, 7, 10, 14, 30, 5).unwrap();
         let id = "2026-07-10_143005_uw_control";
-        let opts = DeployOptions::from_cli("tradier".to_string(), "tradier".to_string());
+        let opts = DeployOptions::from_cli(
+            "tradier".to_string(),
+            "tradier".to_string(),
+            "thetadata".to_string(),
+        );
         let paths = node_paths("/home/opc", "uw_control");
 
         let mut fake = FakeExec::new();

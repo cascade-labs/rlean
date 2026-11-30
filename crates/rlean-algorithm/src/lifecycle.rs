@@ -83,6 +83,9 @@ pub trait AlgorithmRuntimeServices: Send + Sync {
     fn register_scheduled_event(&self, registration: ScheduledEventRegistrationRequest) {
         let _ = registration;
     }
+    fn remove_scheduled_event(&self, name: &str) {
+        let _ = name;
+    }
     fn framework_state(&self) -> Option<Arc<dyn Any + Send + Sync>> {
         None
     }

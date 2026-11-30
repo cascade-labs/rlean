@@ -96,6 +96,9 @@ pub enum CloudCommand {
         /// Live market-data provider serving strategy market subscriptions
         #[arg(long)]
         live_data_feed: String,
+        /// Historical provider used for initialization, seeding, and History
+        #[arg(long)]
+        data_provider_historical: String,
     },
     /// Show live deployment status (one node, or aggregated across all nodes)
     Status {
@@ -184,6 +187,7 @@ pub fn run(args: CloudArgs) -> Result<()> {
             strategy_dir,
             brokerage,
             live_data_feed,
+            data_provider_historical,
         } => {
             let node_reg = NodeRegistry::load()?;
             let node = node_reg
@@ -191,7 +195,7 @@ pub fn run(args: CloudArgs) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("unknown node '{name}' — run `rlean cloud list`"))?
                 .clone();
             let (local_dir, strategy_name) = deploy::resolve_local_strategy(&strategy_dir)?;
-            let opts = DeployOptions::from_cli(brokerage, live_data_feed);
+            let opts = DeployOptions::from_cli(brokerage, live_data_feed, data_provider_historical);
             let node_home = probe_node_home(&exec, &node.ssh_dest)?;
 
             let mut deploy_reg = CloudDeploymentRegistry::load()?;

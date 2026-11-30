@@ -70,7 +70,15 @@ fn chain_for_date(
     );
     let mut contracts = rows
         .into_iter()
-        .filter_map(|row| contract_from_row(&underlying, underlying_price, date, row))
+        .filter_map(|row| {
+            contract_from_row(
+                &underlying,
+                metadata.canonical_permtick.trim_start_matches('?'),
+                underlying_price,
+                date,
+                row,
+            )
+        })
         .collect::<Vec<_>>();
     contracts.retain(|contract| {
         let days = (contract.expiry - selection_date).num_days();
@@ -147,6 +155,7 @@ fn lean_relative_strike_bounds(
 
 fn contract_from_row(
     underlying: &Symbol,
+    option_ticker: &str,
     underlying_price: Decimal,
     date: NaiveDate,
     row: OptionUniverseRow,
@@ -165,8 +174,9 @@ fn contract_from_row(
     let (style, symbol) = if underlying.security_type() == SecurityType::Index {
         (
             OptionStyle::European,
-            Symbol::create_index_option_osi(
+            Symbol::create_index_option_osi_with_ticker(
                 underlying.clone(),
+                option_ticker,
                 strike,
                 expiry,
                 right,

@@ -90,9 +90,11 @@ fn idle_flush_only_emits_completed_frontiers() {
         frontier - TimeSpan::ONE_MINUTE,
         101,
     )));
-    assert!(assembler
-        .advance(frontier - TimeSpan::from_secs(1))
-        .is_none());
+    assert!(
+        assembler
+            .advance(frontier - TimeSpan::from_secs(1))
+            .is_none()
+    );
 
     let ready = assembler.advance(frontier).unwrap();
     assert_eq!(ready.time, frontier);
@@ -207,7 +209,7 @@ fn real_quote_at_custom_frontier_wins_over_fill_forward() {
 }
 
 #[test]
-fn custom_data_between_minute_boundaries_contains_current_quote() {
+fn custom_data_between_minute_boundaries_does_not_reemit_current_quote() {
     let spy = Symbol::create_equity("SPY", &Market::usa());
     let mut quote_config = SubscriptionDataConfig::new_equity(
         spy.clone(),
@@ -226,9 +228,108 @@ fn custom_data_between_minute_boundaries_contains_current_quote() {
     assembler.enqueue(custom_item(utc("2026-07-28T16:00:00Z")));
     let slice = assembler.advance(custom_time).unwrap();
 
-    let quote = &slice.quote_bars[&spy.id.sid];
-    assert_eq!(quote.time, quote_time);
-    assert_eq!(quote.end_time, utc("2026-07-28T16:00:00Z"));
+    assert!(!slice.quote_bars.contains_key(&spy.id.sid));
+    assert_eq!(slice.custom_data["MARKET_TIDE"].len(), 1);
+}
+
+#[test]
+fn repeated_custom_events_publish_each_fill_forward_minute_once() {
+    let spy = Symbol::create_equity("SPY", &Market::usa());
+    let config = SubscriptionDataConfig::new_equity(
+        spy.clone(),
+        Resolution::Minute,
+        DataNormalizationMode::Raw,
+    );
+    let mut assembler = LiveSliceAssembler::new();
+    assembler.set_subscriptions([&config]);
+    assembler.enqueue(LiveDataItem::TradeBar(TradeBar::new(
+        spy.clone(),
+        utc("2026-09-15T15:59:00Z"),
+        TimeSpan::ONE_MINUTE,
+        TradeBarData::new(dec!(758), dec!(758), dec!(758), dec!(758), dec!(100)),
+    )));
+    assert_eq!(
+        assembler
+            .advance(utc("2026-09-15T16:00:00Z"))
+            .unwrap()
+            .bars
+            .len(),
+        1
+    );
+    for (stamp, expected_bars) in [
+        ("2026-09-15T16:00:02Z", 0),
+        ("2026-09-15T16:00:47Z", 0),
+        ("2026-09-15T16:01:00Z", 1),
+        ("2026-09-15T16:01:35Z", 0),
+        ("2026-09-15T16:02:00Z", 1),
+    ] {
+        assembler.enqueue(custom_item(utc(stamp)));
+        let slice = assembler.advance(utc(stamp)).unwrap();
+        assert_eq!(slice.bars.len(), expected_bars, "{stamp}");
+    }
+}
+
+#[test]
+fn real_bar_replaces_same_minute_fill_forward_exactly_once() {
+    let spy = Symbol::create_equity("SPY", &Market::usa());
+    let config = SubscriptionDataConfig::new_equity(
+        spy.clone(),
+        Resolution::Minute,
+        DataNormalizationMode::Raw,
+    );
+    let mut assembler = LiveSliceAssembler::new();
+    assembler.set_subscriptions([&config]);
+    let make_bar = |stamp, close| {
+        LiveDataItem::TradeBar(TradeBar::new(
+            spy.clone(),
+            utc(stamp),
+            TimeSpan::ONE_MINUTE,
+            TradeBarData::new(close, close, close, close, dec!(100)),
+        ))
+    };
+    assembler.enqueue(make_bar("2026-09-15T15:59:00Z", dec!(758)));
+    assembler.advance(utc("2026-09-15T16:00:00Z")).unwrap();
+    assembler.enqueue(custom_item(utc("2026-09-15T16:01:00Z")));
+    let filled = assembler.advance(utc("2026-09-15T16:01:00Z")).unwrap();
+    assert_eq!(filled.bars.values().next().unwrap().close, dec!(758));
+    assembler.enqueue(make_bar("2026-09-15T16:00:00Z", dec!(759)));
+    let actual = assembler.advance(utc("2026-09-15T16:01:01Z")).unwrap();
+    assert_eq!(actual.bars.values().next().unwrap().close, dec!(759));
+    assembler.enqueue(make_bar("2026-09-15T16:00:00Z", dec!(759)));
+    assert!(assembler.advance(utc("2026-09-15T16:01:02Z")).is_none());
+}
+
+#[test]
+fn late_and_duplicate_bars_cannot_rewind_a_published_subscription() {
+    let mut assembler = LiveSliceAssembler::new();
+    let time = utc("2026-09-15T16:00:00Z");
+    assembler.enqueue(LiveDataItem::TradeBar(bar("BTCUSDT", time, 101)));
+    assembler.advance(time + TimeSpan::ONE_MINUTE).unwrap();
+    for source_time in [time, time - TimeSpan::from_hours(1)] {
+        assembler.enqueue(LiveDataItem::TradeBar(bar("BTCUSDT", source_time, 90)));
+        assert!(assembler.advance(time + TimeSpan::from_secs(120)).is_none());
+    }
+    assembler.enqueue(LiveDataItem::TradeBar(bar(
+        "BTCUSDT",
+        time + TimeSpan::ONE_MINUTE,
+        102,
+    )));
+    let next = assembler.advance(time + TimeSpan::from_secs(120)).unwrap();
+    assert_eq!(next.bars.values().next().unwrap().close, dec!(102));
+}
+
+#[test]
+fn out_of_order_provider_batch_preserves_the_newest_bar() {
+    let mut assembler = LiveSliceAssembler::new();
+    let time = DateTime::EPOCH;
+    assembler.enqueue(LiveDataItem::TradeBar(bar(
+        "BTCUSDT",
+        time + TimeSpan::ONE_MINUTE,
+        102,
+    )));
+    assembler.enqueue(LiveDataItem::TradeBar(bar("BTCUSDT", time, 101)));
+    let next = assembler.advance(time + TimeSpan::from_secs(120)).unwrap();
+    assert_eq!(next.bars.values().next().unwrap().close, dec!(102));
 }
 
 #[test]

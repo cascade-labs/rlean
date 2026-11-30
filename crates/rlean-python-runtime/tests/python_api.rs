@@ -85,9 +85,31 @@ assert hasattr(portfolio, "total_portfolio_value")
 assert hasattr(portfolio, "hold_stock")
 
 spy = algo.add_equity("SPY", Resolution.Daily).symbol
+security = algo.securities[spy]
+assert hasattr(security, "bid_price")
+assert hasattr(security, "ask_price")
 ticket = algo.market_order(spy, 1.0, None, False)
 assert hasattr(ticket, "average_fill_price")
 assert hasattr(ticket, "stop_price")
+"#,
+        );
+    }
+
+    #[test]
+    fn transactions_reacquire_ticket_handles_for_restart_safe_tracking() {
+        run_python(
+            r#"
+from AlgorithmImports import QCAlgorithm, Resolution
+
+algo = QCAlgorithm()
+spy = algo.add_equity("SPY", Resolution.Daily).symbol
+submitted = algo.market_order(spy, 3)
+restored = algo.transactions.get_order_ticket(submitted.order_id)
+assert restored is not None
+assert restored.order_id == submitted.order_id
+assert [symbol.value for symbol in restored.get_combo_leg_symbols()] == ["SPY"]
+assert [ticket.order_id for ticket in algo.transactions.get_open_order_tickets()] == [submitted.order_id]
+assert algo.transactions.get_order_ticket(404) is None
 "#,
         );
     }
@@ -185,6 +207,64 @@ algo.schedule.on(
                 1
             );
         });
+    }
+
+    #[test]
+    fn python_schedule_supports_lean_symbol_week_end() {
+        init_python();
+        let state = Arc::new(Mutex::new(QcAlgorithm::new("Algorithm", dec!(100000))));
+        let runtime_context = rlean_engine::AlgorithmRuntimeContext::with_history_service(
+            Arc::new(NullHistoryService),
+            std::collections::HashMap::new(),
+        );
+        let context = AlgorithmConstructionContext::new_with_runtime_services(
+            state,
+            Arc::new(runtime_context.clone()),
+        );
+        AlgorithmHandle::with_default_context(context, || {
+            Python::attach(|py| {
+                let code = std::ffi::CString::new(
+                    r#"
+from AlgorithmImports import QCAlgorithm, Resolution
+
+algo = QCAlgorithm()
+spy = algo.add_equity("SPY", Resolution.Daily).symbol
+algo.date_rules.week_end()
+algo.date_rules.week_end(1)
+algo.date_rules.week_end(days_offset=1)
+algo.schedule.on(
+    algo.date_rules.week_end(spy),
+    algo.time_rules.at(12, 0),
+    lambda: None,
+)
+"#,
+                )
+                .unwrap();
+                py.run(code.as_c_str(), None, None).unwrap();
+            });
+        });
+
+        let before: rlean_core::DateTime =
+            chrono::DateTime::parse_from_rfc3339("2025-07-02T23:59:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                .into();
+        let through: rlean_core::DateTime =
+            chrono::DateTime::parse_from_rfc3339("2025-07-04T23:59:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                .into();
+        runtime_context.schedule().skip_until(before);
+        let events = runtime_context
+            .schedule()
+            .due_events(through, rlean_core::MarketHoursDatabase::global().as_ref());
+        assert_eq!(events.len(), 1);
+        let expected: rlean_core::DateTime =
+            chrono::DateTime::parse_from_rfc3339("2025-07-03T12:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                .into();
+        assert_eq!(events[0].trigger_time, expected);
     }
 
     #[test]
@@ -307,6 +387,22 @@ charts = ChartCollection()
 charts.plot("Strategy", "Equity", "2024-01-01", 100.0)
 assert hasattr(charts, "plot")
 assert not hasattr(charts, "Plot")
+"#,
+        );
+    }
+
+    #[test]
+    fn python_exchange_hours_exposes_next_market_close() {
+        run_python(
+            r#"
+from datetime import datetime
+from AlgorithmImports import QCAlgorithm, Resolution
+
+algo = QCAlgorithm()
+spy = algo.add_equity("SPY", Resolution.Minute).symbol
+hours = algo.securities[spy].exchange.hours
+close = hours.get_next_market_close(datetime(2024, 11, 29, 12, 0), False)
+assert close == datetime(2024, 11, 29, 13, 0), close
 "#,
         );
     }

@@ -281,6 +281,25 @@ impl OrderTicketHandle {
         self.with_view(Vec::new(), |view| view.order_events())
     }
 
+    /// Symbols for every leg in a combo order, in submission order. For a
+    /// single-leg order this returns the order symbol.
+    ///
+    /// <DIV> LEAN exposes separate tickets linked by `GroupOrderManager`.
+    /// Rlean stores one atomic order with embedded legs, so this method exposes
+    /// those canonical symbols without reconstructing derivative SIDs.
+    pub fn combo_leg_symbols(&self) -> Vec<Symbol> {
+        self.view()
+            .map(|view| {
+                let order = view.ticket.order();
+                if order.combo_legs.is_empty() {
+                    vec![order.symbol]
+                } else {
+                    order.combo_legs.into_iter().map(|leg| leg.symbol).collect()
+                }
+            })
+            .unwrap_or_default()
+    }
+
     pub fn cancel(&self, tag: Option<String>) -> bool {
         self.context
             .transactions
@@ -387,6 +406,14 @@ impl OrderTicketHandle {
         self.order_events()
     }
 
+    #[pyo3(name = "get_combo_leg_symbols")]
+    fn py_get_combo_leg_symbols(&self) -> Vec<crate::securities::SymbolHandle> {
+        self.combo_leg_symbols()
+            .into_iter()
+            .map(crate::securities::SymbolHandle::new)
+            .collect()
+    }
+
     #[pyo3(name = "cancel", signature = (tag=None))]
     fn py_cancel(&self, tag: Option<String>) -> bool {
         self.cancel(tag)
@@ -405,6 +432,53 @@ impl OrderTicketHandle {
     #[pyo3(name = "update_tag")]
     fn py_update_tag(&self, tag: String) -> bool {
         self.update_tag(tag)
+    }
+}
+
+/// LEAN-compatible read surface for the algorithm transaction manager.
+///
+/// Order tickets are runtime handles and should not be serialized by an
+/// algorithm. Persist their IDs, then reacquire the handles through this view
+/// after live state restoration.
+#[derive(Clone)]
+#[cfg_attr(feature = "python", pyo3::pyclass(name = "SecurityTransactionManager"))]
+pub struct TransactionManagerHandle {
+    context: OrderTicketContext,
+}
+
+impl TransactionManagerHandle {
+    pub fn new(context: OrderTicketContext) -> Self {
+        Self { context }
+    }
+
+    pub fn get_order_ticket(&self, order_id: i64) -> Option<OrderTicketHandle> {
+        self.context
+            .transactions()
+            .get_ticket(order_id)
+            .map(|_| OrderTicketHandle::new(order_id, self.context.clone()))
+    }
+
+    pub fn get_open_order_tickets(&self) -> Vec<OrderTicketHandle> {
+        self.context
+            .transactions()
+            .get_open_orders()
+            .into_iter()
+            .map(|order| OrderTicketHandle::new(order.id, self.context.clone()))
+            .collect()
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyo3::pymethods]
+impl TransactionManagerHandle {
+    #[pyo3(name = "get_order_ticket")]
+    fn py_get_order_ticket(&self, order_id: i64) -> Option<OrderTicketHandle> {
+        self.get_order_ticket(order_id)
+    }
+
+    #[pyo3(name = "get_open_order_tickets")]
+    fn py_get_open_order_tickets(&self) -> Vec<OrderTicketHandle> {
+        self.get_open_order_tickets()
     }
 }
 
@@ -936,5 +1010,29 @@ mod tests {
         assert_eq!(view.order_events().len(), 3);
         assert!((view.filled_quantity() - 10.0).abs() < 1e-9);
         assert!((view.average_fill_price() - 106.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transaction_manager_handle_reacquires_open_combo_ticket_and_symbols() {
+        use rlean_orders::OrderLeg;
+
+        let manager = Arc::new(TransactionManager::new());
+        let short = Symbol::create_equity("SHORT", &Market::usa());
+        let long = Symbol::create_equity("LONG", &Market::usa());
+        let mut order = Order::market(12, short.clone(), dec!(-7), DateTime::EPOCH, "vertical");
+        order.status = OrderStatus::Submitted;
+        order.combo_legs = vec![
+            OrderLeg::new(short.clone(), dec!(-1), 0),
+            OrderLeg::new(long.clone(), dec!(1), 1),
+        ];
+        manager.add_order(order);
+
+        let transactions =
+            TransactionManagerHandle::new(OrderTicketContext::fixed(manager, DateTime::EPOCH));
+        let ticket = transactions.get_order_ticket(12).expect("restored ticket");
+        assert_eq!(ticket.order_id(), 12);
+        assert_eq!(transactions.get_open_order_tickets().len(), 1);
+        assert_eq!(ticket.combo_leg_symbols(), vec![short, long]);
+        assert!(transactions.get_order_ticket(404).is_none());
     }
 }

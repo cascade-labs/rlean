@@ -540,14 +540,30 @@ async fn publish(
 ) -> Result<PublishedLiveData> {
     let mut published = PublishedLiveData::default();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let value: Value = serde_json::from_str(line)?;
+        let value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::debug!(error = %error, "ignored malformed Tradier websocket message");
+                continue;
+            }
+        };
         if value.get("success").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             bail!("Tradier websocket error: {error}");
         }
-        let event: StreamEvent = serde_json::from_value(value)?;
+        let event: StreamEvent = match serde_json::from_value(value) {
+            Ok(event) => event,
+            Err(error) => {
+                // Tradier occasionally emits blank/null numeric quote fields,
+                // especially for deep 0DTE index-option strikes. A malformed
+                // quote is not a connection failure: discard only that message
+                // and keep the remaining subscriptions live.
+                tracing::debug!(error = %error, "ignored malformed Tradier websocket event");
+                continue;
+            }
+        };
         let symbol = event.symbol().to_ascii_uppercase();
         let current = subscriptions
             .read()
@@ -1233,6 +1249,25 @@ mod tests {
     fn parses_tradier_quote_payload() {
         let event: StreamEvent = serde_json::from_str(r#"{"type":"quote","symbol":"SPY","bid":"500.1","ask":500.2,"bidsz":"10","asksz":11,"biddate":1720000000000,"askdate":1720000000001}"#).unwrap();
         assert_eq!(event.symbol(), "SPY");
+    }
+
+    #[tokio::test]
+    async fn malformed_numeric_event_does_not_disconnect_the_stream() {
+        let subscriptions = RwLock::new(HashMap::new());
+        let (events, _receiver) = mpsc::channel(1);
+        let mut daily_bars = HashMap::new();
+
+        let published = publish(
+            r#"{"type":"quote","symbol":"SPXW260828C07750000","bid":"","ask":"1.0","bidsz":0,"asksz":1,"biddate":0,"askdate":0}"#,
+            &subscriptions,
+            &events,
+            &mut daily_bars,
+        )
+        .await
+        .expect("a malformed quote should be skipped, not abort the websocket");
+
+        assert_eq!(published.equity_events, 0);
+        assert_eq!(published.option_events, 0);
     }
 
     #[test]

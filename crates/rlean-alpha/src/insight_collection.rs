@@ -195,7 +195,12 @@ impl InsightCollection {
                 symbol_insights
                     .iter()
                     .filter(|i| i.is_active(utc_now))
-                    .max_by_key(|i| i.generated_time_utc.0)
+                    // Several insights can be emitted for the same symbol on
+                    // one Slice. GeneratedTimeUtc is then identical, so the
+                    // monotonic Insight id is the deterministic emission-order
+                    // tie-breaker. This is important for Flat -> Up re-entry
+                    // sequences used by UW strategies.
+                    .max_by_key(|i| (i.generated_time_utc.0, i.id))
                     .cloned()
             })
             .collect()

@@ -1518,13 +1518,61 @@ impl PortfolioTargetProjection {
     }
 
     #[staticmethod]
-    #[pyo3(name = "Percent", signature = (symbol, percent, tag=None))]
-    fn py_percent_pascal(
-        symbol: crate::securities::SymbolHandle,
-        percent: f64,
-        tag: Option<String>,
-    ) -> Self {
-        Self::py_percent(symbol, percent, tag)
+    #[pyo3(name = "Percent", signature = (*args))]
+    fn py_percent_pascal(args: &pyo3::Bound<'_, pyo3::types::PyTuple>) -> pyo3::PyResult<Self> {
+        use pyo3::types::{PyAnyMethods, PyTupleMethods};
+
+        let invalid_arity = || {
+            pyo3::exceptions::PyTypeError::new_err(
+                "PortfolioTarget.Percent expects (symbol, percent[, tag]) or ".to_owned()
+                    + "(algorithm, symbol, percent[, tag])",
+            )
+        };
+        let optional_tag = |index: usize| -> pyo3::PyResult<Option<String>> {
+            let value = args.get_item(index)?;
+            if value.is_none() {
+                Ok(None)
+            } else {
+                value.extract::<String>().map(Some)
+            }
+        };
+
+        match args.len() {
+            2 | 3
+                if args
+                    .get_item(0)?
+                    .extract::<crate::securities::SymbolHandle>()
+                    .is_ok() =>
+            {
+                let symbol = args
+                    .get_item(0)?
+                    .extract::<crate::securities::SymbolHandle>()?;
+                let percent = args.get_item(1)?.extract::<f64>()?;
+                let tag = if args.len() == 3 {
+                    optional_tag(2)?
+                } else {
+                    None
+                };
+                Ok(Self::py_percent(symbol, percent, tag))
+            }
+            3 | 4 => {
+                // QuantConnect compatibility overload. The algorithm argument
+                // is part of LEAN's sizing API; rlean defers percentage-to-
+                // quantity conversion until the engine supplies portfolio
+                // value and prices, so it is intentionally not dereferenced.
+                let symbol = args
+                    .get_item(1)?
+                    .extract::<crate::securities::SymbolHandle>()?;
+                let percent = args.get_item(2)?.extract::<f64>()?;
+                let tag = if args.len() == 4 {
+                    optional_tag(3)?
+                } else {
+                    None
+                };
+                Ok(Self::py_percent(symbol, percent, tag))
+            }
+            _ => Err(invalid_arity()),
+        }
     }
 
     #[new]
@@ -1744,5 +1792,60 @@ mod tests {
         assert_eq!(target.symbol, symbol);
         assert_eq!(target.quantity, Decimal::from(50));
         assert_eq!(target.tag, "half");
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn portfolio_target_percent_accepts_rlean_and_quantconnect_signatures() {
+        use pyo3::ffi::c_str;
+        use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
+        use pyo3::Python;
+
+        Python::attach(|py| {
+            let symbol = Symbol::create_equity("SPY", &rlean_core::Market::usa());
+            let locals = PyDict::new(py);
+            locals
+                .set_item(
+                    "PortfolioTarget",
+                    py.get_type::<PortfolioTargetProjection>(),
+                )
+                .unwrap();
+            locals
+                .set_item(
+                    "symbol",
+                    pyo3::Py::new(py, crate::securities::SymbolHandle::new(symbol.clone()))
+                        .unwrap(),
+                )
+                .unwrap();
+            locals.set_item("algorithm", py.None()).unwrap();
+
+            let rlean = py
+                .eval(
+                    c_str!("PortfolioTarget.Percent(symbol, 0.2, 'rlean')"),
+                    None,
+                    Some(&locals),
+                )
+                .unwrap();
+            let rlean = rlean
+                .extract::<pyo3::PyRef<'_, PortfolioTargetProjection>>()
+                .unwrap();
+            assert_eq!(rlean.symbol, symbol);
+            assert_eq!(rlean.percent, Some(0.2));
+            assert_eq!(rlean.tag, "rlean");
+
+            let quantconnect = py
+                .eval(
+                    c_str!("PortfolioTarget.Percent(algorithm, symbol, 0.3, 'qc')"),
+                    None,
+                    Some(&locals),
+                )
+                .unwrap();
+            let quantconnect = quantconnect
+                .extract::<pyo3::PyRef<'_, PortfolioTargetProjection>>()
+                .unwrap();
+            assert_eq!(quantconnect.symbol, symbol);
+            assert_eq!(quantconnect.percent, Some(0.3));
+            assert_eq!(quantconnect.tag, "qc");
+        });
     }
 }

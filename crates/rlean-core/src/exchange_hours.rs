@@ -115,6 +115,9 @@ impl MarketHoursDatabase {
 
         let mut defaults = HashMap::new();
         defaults.insert(SecurityType::Equity, us_equity.clone());
+        // Index underlyings (including SPX) must share the regular session
+        // calendar instead of falling through to the 24/7 crypto fallback.
+        defaults.insert(SecurityType::Index, us_equity.clone());
         defaults.insert(SecurityType::Option, us_equity.clone());
         defaults.insert(SecurityType::IndexOption, us_equity.clone());
         defaults.insert(SecurityType::Forex, forex);
@@ -349,6 +352,30 @@ impl ExchangeHours {
         self.is_open_at(NanosecondTimestamp::from(local.with_timezone(&chrono::Utc)))
     }
 
+    /// Return the first regular-session market close strictly after an
+    /// exchange-local date and time.
+    ///
+    /// This mirrors LEAN's `SecurityExchangeHours.GetNextMarketClose` for the
+    /// regular-hours calendars represented by rlean. Holidays, weekends, and
+    /// early-close overrides are respected.
+    pub fn next_market_close(&self, from: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+        let tz: Tz = self.timezone.parse().ok()?;
+        // C# LEAN searches from the current date through the next 14 dates.
+        for day_offset in 0..15 {
+            let date = from
+                .date()
+                .checked_add_days(chrono::Days::new(day_offset))?;
+            let Some((_, close)) = self.session_bounds(date) else {
+                continue;
+            };
+            let local_close = close.to_tz(tz).naive_local();
+            if local_close > from {
+                return Some(local_close);
+            }
+        }
+        None
+    }
+
     pub fn next_open(&self, from: NanosecondTimestamp) -> Option<NanosecondTimestamp> {
         // Search up to 10 days ahead
         let tz: Tz = self.timezone.parse().unwrap_or(chrono_tz::UTC);
@@ -412,6 +439,22 @@ impl ExchangeHours {
 mod tests {
     use super::*;
     use crate::Market;
+
+    #[test]
+    fn spx_underlying_uses_regular_session_close() {
+        use chrono::Timelike;
+        let database = MarketHoursDatabase::from_builtin_defaults();
+        let spx = Symbol::create_index("SPX", &Market::usa());
+        let hours = database.exchange_hours(&spx);
+        let (_, close) = hours
+            .session_bounds(NaiveDate::from_ymd_opt(2026, 9, 8).unwrap())
+            .unwrap();
+        let local_close = close.to_utc().with_timezone(&crate::time::tz::NEW_YORK);
+        assert_eq!((local_close.hour(), local_close.minute()), (16, 0));
+        assert!(hours
+            .session_bounds(NaiveDate::from_ymd_opt(2026, 9, 6).unwrap())
+            .is_none());
+    }
 
     #[test]
     fn local_naive_open_check_uses_exchange_definition() {
@@ -494,6 +537,38 @@ mod tests {
                 chrono::Utc
                     .with_ymd_and_hms(2024, 11, 29, 18, 0, 0)
                     .single()
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn next_market_close_respects_early_closes_and_skips_closed_days() {
+        let mut hours = ExchangeHours::us_equity();
+        let friday = NaiveDate::from_ymd_opt(2024, 11, 29).unwrap();
+        hours
+            .early_closes
+            .insert(friday, TimeSpan::from_secs(13 * 60 * 60));
+
+        assert_eq!(
+            hours.next_market_close(friday.and_hms_opt(12, 0, 0).unwrap()),
+            Some(friday.and_hms_opt(13, 0, 0).unwrap())
+        );
+        assert_eq!(
+            hours.next_market_close(
+                NaiveDate::from_ymd_opt(2024, 11, 28)
+                    .unwrap()
+                    .and_hms_opt(10, 0, 0)
+                    .unwrap()
+            ),
+            Some(friday.and_hms_opt(13, 0, 0).unwrap())
+        );
+        assert_eq!(
+            hours.next_market_close(friday.and_hms_opt(13, 0, 0).unwrap()),
+            Some(
+                NaiveDate::from_ymd_opt(2024, 12, 2)
+                    .unwrap()
+                    .and_hms_opt(16, 0, 0)
                     .unwrap()
             )
         );

@@ -29,6 +29,65 @@ fn date_rule_offsets_match_lean_month_start_and_end_offsets() {
 }
 
 #[test]
+fn week_end_without_symbol_is_friday_minus_calendar_offset_like_lean() {
+    let database = MarketHoursDatabase::global();
+    let friday = DateRules::week_end(None, 0);
+    let thursday = DateRules::week_end(None, 1);
+    let prior_saturday = DateRules::week_end(None, 6);
+
+    assert!(friday.applies_on_with_market_hours(date(2025, 7, 4), database.as_ref()));
+    assert!(!friday.applies_on_with_market_hours(date(2025, 7, 3), database.as_ref()));
+    assert!(thursday.applies_on_with_market_hours(date(2025, 7, 3), database.as_ref()));
+    assert!(prior_saturday.applies_on_with_market_hours(date(2025, 7, 5), database.as_ref()));
+}
+
+#[test]
+fn symbol_week_end_uses_last_tradable_day_and_trading_day_offsets() {
+    let database = MarketHoursDatabase::global();
+    let spy = Symbol::create_equity("SPY", &Market::usa());
+    let week_end = DateRules::week_end(Some(spy.clone()), 0);
+    let one_trading_day_before = DateRules::week_end(Some(spy), 1);
+
+    // Friday 2025-07-04 is a US market holiday, so LEAN WeekEnd(SPY) is
+    // Thursday. The one-trading-day offset is Wednesday, not Tuesday/Friday.
+    assert!(week_end.applies_on_with_market_hours(date(2025, 7, 3), database.as_ref()));
+    assert!(!week_end.applies_on_with_market_hours(date(2025, 7, 4), database.as_ref()));
+    assert!(
+        one_trading_day_before.applies_on_with_market_hours(date(2025, 7, 2), database.as_ref())
+    );
+}
+
+#[test]
+fn schedule_manager_fires_symbol_week_end_on_holiday_shortened_week() {
+    let spy = Symbol::create_equity("SPY", &Market::usa());
+    let manager = rlean_scheduling::ScheduleManager::new();
+    manager.add(
+        "weekly-train",
+        DateRules::week_end(Some(spy), 0),
+        TimeRules::at(12, 0),
+        || Ok(()),
+    );
+
+    let before = chrono::DateTime::parse_from_rfc3339("2025-07-02T23:59:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into();
+    let through = chrono::DateTime::parse_from_rfc3339("2025-07-04T23:59:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into();
+    manager.skip_until(before);
+    let events = manager.due_events(through, MarketHoursDatabase::global().as_ref());
+
+    assert_eq!(events.len(), 1);
+    let expected = chrono::DateTime::parse_from_rfc3339("2025-07-03T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into();
+    assert_eq!(events[0].trigger_time, expected);
+}
+
+#[test]
 fn time_rules_construct_expected_offsets() {
     // Mirrors LEAN TimeRulesTests for At/Every/market-offset construction.
     match TimeRules::at(9, 31) {
@@ -93,6 +152,31 @@ fn before_market_close_uses_exchange_calendar_and_early_close() {
     assert_eq!(events[0].trigger_time, due);
     (events[0].callback.lock())().unwrap();
     assert_eq!(*fired.lock().unwrap(), 1);
+}
+
+#[test]
+fn after_market_open_for_symbol_uses_exchange_timezone() {
+    let spy = Symbol::create_equity("SPY", &Market::usa());
+    let manager = rlean_scheduling::ScheduleManager::new();
+    manager.add(
+        "open-catchup",
+        DateRule::EveryDay,
+        TimeRules::after_market_open_for_symbol(spy, 1),
+        || Ok(()),
+    );
+    // Monday, October 5, 2026: 09:31 New York is 13:31 UTC.
+    let before = chrono::DateTime::parse_from_rfc3339("2026-10-05T13:30:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into();
+    let at_open = chrono::DateTime::parse_from_rfc3339("2026-10-05T13:31:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into();
+    manager.skip_until(before);
+    let events = manager.due_events(at_open, MarketHoursDatabase::global().as_ref());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].trigger_time, at_open);
 }
 
 #[test]

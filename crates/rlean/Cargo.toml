@@ -52,6 +52,8 @@ ctrlc = "3.5.2"
 tempfile           = { workspace = true }
 sha2               = { workspace = true }
 uuid               = { workspace = true }
+reqwest            = { workspace = true }
+zip                = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
