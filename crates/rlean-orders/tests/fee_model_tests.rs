@@ -422,7 +422,7 @@ fn tradier_option_buy_below_clearing_cap() {
 #[test]
 fn tradier_option_buy_caps_clearing_fee_at_15() {
     // 4761 contracts: clearing = min(4761 * 0.0775, 15) = $15.00 (uncapped $368.9775)
-    // ORF + reporting = 4761 * 0.0254 = $120.9294 → total $135.9294
+    // Rounded ORF + reporting = $120.93 → total $135.93
     let model = TradierFeeModel;
     let sym = Symbol::create_equity("SPY", &Market::usa());
     let order = Order::market(1, sym, dec!(4761), ts(0), "");
@@ -435,12 +435,13 @@ fn tradier_option_buy_caps_clearing_fee_at_15() {
         dec!(100),
     );
     let fee = model.get_order_fee(&p);
-    assert_eq!(fee.amount, dec!(135.9294));
+    assert_eq!(fee.amount, dec!(135.93));
 }
 
 #[test]
 fn tradier_option_sell_adds_taf() {
-    // Same 100-contract leg as the buy, plus TAF = 100 * 0.00279 = $0.279
+    // Same 100-contract leg as the buy, plus rounded-up TAF ($0.28) and
+    // SEC sell fee (100 * 100 * $5 * 0.00002060 = $1.03).
     let model = TradierFeeModel;
     let sym = Symbol::create_equity("AAPL", &Market::usa());
     let order = Order::market(1, sym, dec!(-100), ts(0), "");
@@ -453,13 +454,13 @@ fn tradier_option_sell_adds_taf() {
         dec!(100),
     );
     let fee = model.get_order_fee(&p);
-    assert_eq!(fee.amount, dec!(10.569));
+    assert_eq!(fee.amount, dec!(11.60));
 }
 
 #[test]
 fn tradier_index_option_sell_over_cap() {
-    // Capped clearing still applies to index options: 4761 sell contracts
-    // → $15.00 + $120.9294 + 4761 * 0.00279 = $149.21259
+    // Capped clearing still applies to index options, plus Tradier Pro Plus'
+    // $0.10 commission and SPX's $0.60 single-listed index fee per contract.
     let model = TradierFeeModel;
     let sym = Symbol::create_equity("SPX", &Market::usa());
     let order = Order::market(1, sym, dec!(-4761), ts(0), "");
@@ -472,7 +473,7 @@ fn tradier_index_option_sell_over_cap() {
         dec!(100),
     );
     let fee = model.get_order_fee(&p);
-    assert_eq!(fee.amount, dec!(149.21259));
+    assert_eq!(fee.amount, dec!(3580.00));
 }
 
 #[test]

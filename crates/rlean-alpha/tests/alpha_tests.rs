@@ -251,6 +251,25 @@ mod insight_collection_tests {
     }
 
     #[test]
+    fn collection_uses_emission_order_for_same_slice_insights() {
+        let mut col = InsightCollection::new();
+        let sym = spy();
+        let slice_time = NanosecondTimestamp::from_secs(1_700_000_000);
+        let first =
+            Insight::up(sym.clone(), TimeSpan::from_days(1)).with_generated_time_utc(slice_time);
+        let second = Insight::down(sym, TimeSpan::from_days(1)).with_generated_time_utc(slice_time);
+        assert!(second.id > first.id);
+
+        col.add(first);
+        col.add(second.clone());
+
+        let active = col.latest_active_per_symbol(slice_time);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, second.id);
+        assert_eq!(active[0].direction, InsightDirection::Down);
+    }
+
+    #[test]
     fn collection_expire_symbols_removes_active_insights() {
         let mut col = InsightCollection::new();
         let spy = spy();

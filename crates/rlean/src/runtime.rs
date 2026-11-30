@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use rlean_brokerages::{
-    Brokerage, HttpBrokerage, HttpBrokerageConfig, TradierBrokerage, TradierBrokerageConfig,
+    Brokerage, AgentBrokerage, AgentBrokerageConfig, TradierBrokerage, TradierBrokerageConfig,
     TradierEnvironment as TradierBrokerageEnvironment,
 };
 use rlean_data_providers::LiveDataProvider;
@@ -62,9 +62,11 @@ pub(crate) async fn historical_data_provider(
                         "historical provider massive requires config key massive.api_key"
                     )
                 })?;
-            Arc::new(MassiveHistoricalDataProvider::new(MassiveConfig::new(
-                api_key,
-            ))?)
+            let mut provider_config = MassiveConfig::new(api_key);
+            if let Some(requests_per_second) = optional_f64(&provider_cfg, "requests_per_second") {
+                provider_config.requests_per_second = requests_per_second;
+            }
+            Arc::new(MassiveHistoricalDataProvider::new(provider_config)?)
         }
         "thetadata" => {
             let provider_cfg = global.get_provider("thetadata");
@@ -163,8 +165,18 @@ pub(crate) async fn live_data_provider(
         }
         "tradier" => {
             let provider_cfg = global.get_provider("tradier");
-            let token = required_string(&provider_cfg, "access_token", "tradier")?;
-            let environment = match optional_string(&provider_cfg, "environment").as_deref() {
+            // Tradier sandbox tokens can route paper orders but commonly lack
+            // the streaming scope. Allow market data to use a separate live
+            // token/environment while keeping the execution credentials in the
+            // canonical access_token/environment fields.
+            let token = optional_string(&provider_cfg, "market_data_access_token")
+                .or_else(|| optional_string(&provider_cfg, "access_token"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("tradier requires config key tradier.access_token")
+                })?;
+            let data_environment = optional_string(&provider_cfg, "market_data_environment")
+                .or_else(|| optional_string(&provider_cfg, "environment"));
+            let environment = match data_environment.as_deref() {
                 Some("paper") | Some("sandbox") => TradierDataEnvironment::Paper,
                 _ => TradierDataEnvironment::Live,
             };
@@ -197,15 +209,18 @@ pub(crate) fn execution_brokerage(args: &RunArgs) -> Result<Option<Box<dyn Broke
         return Ok(None);
     }
     match name {
-        "http" => {
+        "agent" => {
+            if args.brokerage_account.as_deref().map(str::trim).filter(|value| !value.is_empty()).is_none() {
+                anyhow::bail!("Agent brokerage requires an explicit --brokerage-account");
+            }
             let url = args
                 .brokerage_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("HTTP brokerage requires --brokerage-url"))?;
-            Ok(Some(Box::new(HttpBrokerage::new(
-                HttpBrokerageConfig::new(url, args.brokerage_account.clone()),
+                .ok_or_else(|| anyhow::anyhow!("Agent brokerage requires --brokerage-url"))?;
+            Ok(Some(Box::new(AgentBrokerage::new(
+                AgentBrokerageConfig::new(url, args.brokerage_account.clone()),
             )?)))
         }
         "tradier" | "tradierbrokerage" => {

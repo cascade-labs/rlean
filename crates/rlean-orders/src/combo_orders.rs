@@ -2,7 +2,7 @@ use rlean_core::{DateTime, Price, Quantity, Symbol};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::order::{Order, OrderType};
+use crate::order::{Order, OrderLeg, OrderType};
 
 // ─── ComboLegDetails ─────────────────────────────────────────────────────────
 
@@ -10,26 +10,7 @@ use crate::order::{Order, OrderType};
 ///
 /// In C#, leg details are managed via `GroupOrderManager`; here we flatten them
 /// into a plain struct that can be embedded directly in the combo order structs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComboLegDetails {
-    /// The security for this leg.
-    pub symbol: Symbol,
-    /// The signed quantity ratio for this leg relative to the group quantity.
-    /// Positive = buy, negative = sell.
-    pub quantity: Quantity,
-    /// The order ID generated for this leg.
-    pub order_id: i64,
-}
-
-impl ComboLegDetails {
-    pub fn new(symbol: Symbol, quantity: Quantity, order_id: i64) -> Self {
-        Self {
-            symbol,
-            quantity,
-            order_id,
-        }
-    }
-}
+pub type ComboLegDetails = OrderLeg;
 
 // ─── ComboMarketOrder ────────────────────────────────────────────────────────
 
@@ -61,6 +42,7 @@ impl ComboMarketOrder {
     ) -> Self {
         let mut order = Order::market(id, symbol, quantity, time, tag);
         order.order_type = OrderType::ComboMarket;
+        order.combo_legs = legs.clone();
         Self { order, legs }
     }
 
@@ -109,6 +91,7 @@ impl ComboLimitOrder {
         let mut order = Order::market(id, symbol, quantity, time, tag);
         order.order_type = OrderType::ComboLimit;
         order.limit_price = Some(limit_price);
+        order.combo_legs = legs.clone();
         Self {
             order,
             limit_price,
@@ -164,6 +147,7 @@ impl ComboLegLimitOrder {
         let mut order = Order::market(id, symbol, quantity, time, tag);
         order.order_type = OrderType::ComboLegLimit;
         order.limit_price = Some(limit_price);
+        order.combo_legs = legs.clone();
         Self {
             order,
             limit_price,
@@ -193,6 +177,7 @@ mod tests {
         let order = ComboMarketOrder::new(1, sym("SPY"), dec!(1), DateTime::EPOCH, "", legs);
         assert!(order.find_leg(2).is_some());
         assert!(order.find_leg(99).is_none());
+        assert_eq!(order.order.combo_legs, order.legs);
     }
 
     #[test]
@@ -202,6 +187,24 @@ mod tests {
         assert!(order.would_fill(dec!(4))); // cheaper than limit
         assert!(order.would_fill(dec!(5))); // at limit
         assert!(!order.would_fill(dec!(6))); // too expensive
+    }
+
+    #[test]
+    fn combo_limit_preserves_legs_on_submitted_order() {
+        let legs = vec![
+            ComboLegDetails::new(sym("SPY"), dec!(-1), 1),
+            ComboLegDetails::new(sym("QQQ"), dec!(1), 2),
+        ];
+        let order = ComboLimitOrder::new(
+            1,
+            sym("SPY"),
+            dec!(-1),
+            dec!(1.25),
+            DateTime::EPOCH,
+            "",
+            legs.clone(),
+        );
+        assert_eq!(order.order.combo_legs, legs);
     }
 
     #[test]

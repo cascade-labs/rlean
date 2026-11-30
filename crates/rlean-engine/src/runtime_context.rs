@@ -193,6 +193,10 @@ impl AlgorithmRuntimeServices for AlgorithmRuntimeContext {
         );
     }
 
+    fn remove_scheduled_event(&self, name: &str) {
+        self.schedule.remove(name);
+    }
+
     fn framework_state(&self) -> Option<Arc<dyn Any + Send + Sync>> {
         Some(self.framework())
     }

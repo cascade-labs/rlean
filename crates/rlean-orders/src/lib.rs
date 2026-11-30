@@ -50,7 +50,10 @@ pub use fill_model::{
 };
 pub use limit_if_touched_order::LimitIfTouchedOrder;
 pub use option_exercise_order::OptionExerciseOrder;
-pub use order::{Order, OrderDirection, OrderStatus, OrderSubmissionData, OrderType, TimeInForce};
+pub use order::{
+    Order, OrderDirection, OrderLeg, OrderLegFill, OrderStatus, OrderSubmissionData, OrderType,
+    TimeInForce,
+};
 pub use order_event::OrderEvent;
 pub use order_processor::OrderProcessor;
 pub use order_ticket::{OrderTicket, UpdateOrderFields};

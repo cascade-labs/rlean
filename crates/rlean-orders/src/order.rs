@@ -60,6 +60,37 @@ pub enum OrderDirection {
     Hold,
 }
 
+/// One signed ratio leg of an atomic multi-leg order.
+///
+/// `quantity` is relative to the parent combo quantity: positive buys the leg
+/// and negative sells it. Keeping the legs on the core `Order` is required
+/// because brokerage submission receives an `Order`, not the convenience
+/// combo wrapper used by the algorithm API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderLeg {
+    pub symbol: Symbol,
+    pub quantity: Quantity,
+    pub order_id: i64,
+}
+
+impl OrderLeg {
+    pub fn new(symbol: Symbol, quantity: Quantity, order_id: i64) -> Self {
+        Self {
+            symbol,
+            quantity,
+            order_id,
+        }
+    }
+}
+
+/// Brokerage-reported cumulative execution state for one combo leg.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderLegFill {
+    pub symbol: Symbol,
+    pub cumulative_filled_quantity: Quantity,
+    pub average_fill_price: Price,
+}
+
 impl OrderDirection {
     pub fn from_quantity(qty: Quantity) -> Self {
         if qty > dec!(0) {
@@ -113,11 +144,20 @@ pub struct Order {
     pub quantity: Quantity,
     pub filled_quantity: Quantity,
     pub average_fill_price: Price,
+    /// Cumulative commission/fees reported by the brokerage.
+    #[serde(default)]
+    pub brokerage_fee: Price,
     pub order_type: OrderType,
     pub status: OrderStatus,
     pub time_in_force: TimeInForce,
     pub tag: String,
     pub properties: OrderProperties,
+    /// Atomic combo legs. Empty for ordinary single-security orders.
+    #[serde(default)]
+    pub combo_legs: Vec<OrderLeg>,
+    /// Cumulative broker execution state for combo legs. Empty until fills.
+    #[serde(default)]
+    pub combo_leg_fills: Vec<OrderLegFill>,
     #[serde(default)]
     pub order_submission_data: Option<OrderSubmissionData>,
     // For limit/stop orders
@@ -169,11 +209,14 @@ impl Order {
             quantity,
             filled_quantity: dec!(0),
             average_fill_price: dec!(0),
+            brokerage_fee: dec!(0),
             order_type: OrderType::Market,
             status: OrderStatus::New,
             time_in_force: TimeInForce::GoodTilCanceled,
             tag: tag.to_string(),
             properties: Default::default(),
+            combo_legs: vec![],
+            combo_leg_fills: vec![],
             order_submission_data: None,
             limit_price: None,
             stop_price: None,

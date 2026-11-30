@@ -28,6 +28,12 @@ use std::time::{Duration, Instant};
 /// enter the live event stream.
 const LIVE_CUSTOM_DATA_MAX_AGE_NS: i64 = 10 * 60 * 1_000_000_000;
 
+/// Bound work drained from market-data channels before scheduled events and
+/// brokerage updates get another turn in the live loop.
+const MAX_LIVE_ITEMS_PER_CYCLE: usize = 1_024;
+const LIVE_QUEUE_WARNING_THRESHOLD: usize = 10_000;
+const LIVE_QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
 /// LEAN-style real-time pulse source. LiveSynchronizer advances the algorithm
 /// clock from wall time after warmup even when no subscription produced data;
 /// the pulse is a clock event, not a Slice delivered to `OnData`.
@@ -119,11 +125,13 @@ where
         algorithm.advance_removal_time_step();
         algorithm.process_pending_direct_security_removals();
     }
-    // The deployment selects execution independently from strategy source.
-    // Strategies often set a brokerage model for backtests in Initialize;
-    // re-apply the live deployment model so the same strategy can be deployed
-    // through Fidelity, Robinhood, Tradier, or paper without source edits.
-    algorithm_manager.set_brokerage_model(config.brokerage_model);
+    // A real deployment selects execution independently from strategy source.
+    // Internal paper execution intentionally preserves the model declared by
+    // the strategy in Initialize, so paper fills, order validation, and fees
+    // can rehearse the intended live brokerage without routing real orders.
+    if real_routing {
+        algorithm_manager.set_brokerage_model(config.brokerage_model);
+    }
     let risk_free_interest_rate_model: Arc<dyn rlean_core::RiskFreeInterestRateModel> = Arc::new(
         crate::risk_free_interest_rate::load_risk_free_interest_rate_model(
             &config.historical_provider,
@@ -435,6 +443,7 @@ where
     let mut assembler = LiveSliceAssembler::new();
     assembler.set_subscriptions(live_subscriptions.configs.values());
     let mut time_pulse = LiveTimePulse::new(rlean_core::DateTime::now());
+    let mut last_queue_warning_at: Option<Instant> = None;
 
     'live: loop {
         if should_stop(
@@ -444,6 +453,23 @@ where
             config.max_runtime,
         ) {
             break;
+        }
+
+        let queued_items = live_subscriptions
+            .queued_items()
+            .saturating_add(assembler.pending_len());
+        if queued_items > LIVE_QUEUE_WARNING_THRESHOLD {
+            let now = Instant::now();
+            if last_queue_warning_at
+                .is_none_or(|last| now.duration_since(last) >= LIVE_QUEUE_WARNING_INTERVAL)
+            {
+                tracing::warn!(
+                    queued_items,
+                    subscription_count = live_subscriptions.market.len(),
+                    "live market-data backlog is high"
+                );
+                last_queue_warning_at = Some(now);
+            }
         }
 
         // C# LEAN's LiveTradingRealTimeHandler is driven by wall time, not by
@@ -489,16 +515,12 @@ where
         let poll = poll_live_item(&mut live_subscriptions, Duration::from_millis(250));
         match poll {
             LivePoll::Item(item) => {
-                assembler.enqueue(*item);
-                loop {
-                    match poll_live_item(&mut live_subscriptions, Duration::ZERO) {
-                        LivePoll::Item(item) => assembler.enqueue(*item),
-                        LivePoll::Idle => break,
-                        LivePoll::StreamLost => {
-                            anyhow::bail!("live data provider event stream ended unexpectedly")
-                        }
-                    }
-                }
+                drain_live_items(
+                    LivePoll::Item(item),
+                    &mut assembler,
+                    MAX_LIVE_ITEMS_PER_CYCLE,
+                    || poll_live_item(&mut live_subscriptions, Duration::ZERO),
+                )?;
             }
             LivePoll::Idle => {}
             LivePoll::StreamLost => {
@@ -571,9 +593,11 @@ where
             )
             .await?;
 
-            if algorithm_manager.algorithm().terminal_status().is_some()
-                || algorithm_manager.algorithm().runtime_error().is_some()
-            {
+            if let Some(error) = algorithm_manager.algorithm().runtime_error() {
+                tracing::error!(error = %error, "live algorithm runtime error");
+                break 'live;
+            }
+            if algorithm_manager.algorithm().terminal_status().is_some() {
                 break 'live;
             }
             if should_stop(
@@ -1040,6 +1064,17 @@ async fn service_live_brokerage<B: AlgorithmBridge>(
         trade_builder,
         completed_trades,
     );
+    // A daily-only live strategy may have no market-data slice between a
+    // reducing fill and the close. Revisit retained execution targets as soon
+    // as the brokerage reports a fill so buys blocked by pre-sale buying power
+    // can be submitted during the same session.
+    if all_order_events[previous_order_events..]
+        .iter()
+        .any(|event| event.status.is_fill())
+    {
+        let fill_slice = rlean_data::Slice::new(rlean_core::DateTime::now());
+        algorithm_manager.run_framework(&fill_slice, services);
+    }
     let invalid_events = algorithm_manager
         .algorithm()
         .algorithm_state()
@@ -1316,30 +1351,72 @@ enum LivePoll {
 }
 
 fn poll_live_item(subscriptions: &mut LiveSubscriptionSet, timeout: Duration) -> LivePoll {
-    // Non-blocking sweep across every subscription: prefer a ready item, but
-    // surface any dropped stream so the runner reconnects instead of trading
-    // blind on a dead subscription.
-    for subscription in subscriptions.market.values() {
-        match subscription.receiver.recv_timeout(Duration::ZERO) {
-            Ok(Ok(item)) => return LivePoll::Item(Box::new(item)),
-            Ok(Err(_)) => return LivePoll::StreamLost,
+    let receivers: Vec<_> = subscriptions
+        .market
+        .values()
+        .map(|subscription| &subscription.receiver)
+        .collect();
+    poll_live_receivers(&receivers, &mut subscriptions.poll_cursor, timeout)
+}
+
+fn poll_live_receivers(
+    receivers: &[&crossbeam_channel::Receiver<rlean_core::Result<LiveDataItem>>],
+    poll_cursor: &mut usize,
+    timeout: Duration,
+) -> LivePoll {
+    let len = receivers.len();
+    if len == 0 {
+        return LivePoll::Idle;
+    }
+
+    let start = *poll_cursor % len;
+    for offset in 0..len {
+        let index = (start + offset) % len;
+        match receivers[index].recv_timeout(Duration::ZERO) {
+            Ok(Ok(item)) => {
+                *poll_cursor = (index + 1) % len;
+                return LivePoll::Item(Box::new(item));
+            }
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return LivePoll::StreamLost,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return LivePoll::StreamLost,
         }
     }
 
-    // Nothing ready and no drop detected; block briefly on one subscription so the
-    // runner loop does not busy-spin. Other subscriptions are picked up by the
-    // non-blocking sweep on the next iteration.
-    let Some(subscription) = subscriptions.market.values().next() else {
-        return LivePoll::Idle;
-    };
-    match subscription.receiver.recv_timeout(timeout) {
+    // Nothing ready and no drop detected; briefly wait on the next receiver in
+    // the rotation. Advance even after a timeout so one quiet subscription
+    // cannot monopolize the wait while other subscriptions become active.
+    let index = start;
+    let result = receivers[index].recv_timeout(timeout);
+    *poll_cursor = (index + 1) % len;
+    match result {
         Ok(Ok(item)) => LivePoll::Item(Box::new(item)),
-        Ok(Err(_)) => LivePoll::StreamLost,
+        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => LivePoll::StreamLost,
         Err(RecvTimeoutError::Timeout) => LivePoll::Idle,
-        Err(RecvTimeoutError::Disconnected) => LivePoll::StreamLost,
     }
+}
+
+fn drain_live_items(
+    first: LivePoll,
+    assembler: &mut LiveSliceAssembler,
+    limit: usize,
+    mut poll_next: impl FnMut() -> LivePoll,
+) -> Result<usize> {
+    let mut next = Some(first);
+    let mut drained = 0;
+    while drained < limit {
+        let poll = next.take().unwrap_or_else(&mut poll_next);
+        match poll {
+            LivePoll::Item(item) => {
+                assembler.enqueue(*item);
+                drained += 1;
+            }
+            LivePoll::Idle => break,
+            LivePoll::StreamLost => {
+                anyhow::bail!("live data provider event stream ended unexpectedly")
+            }
+        }
+    }
+    Ok(drained)
 }
 
 #[derive(Clone)]
@@ -1355,9 +1432,16 @@ struct LiveSubscriptionSet {
     senders: Arc<std::sync::Mutex<HashMap<u64, ProviderSubscriptionSender>>>,
     dispatcher: tokio::task::JoinHandle<()>,
     last_synced_ids: Option<HashSet<u64>>,
+    poll_cursor: usize,
 }
 
 impl LiveSubscriptionSet {
+    fn queued_items(&self) -> usize {
+        self.market.values().fold(0usize, |total, subscription| {
+            total.saturating_add(subscription.receiver.len())
+        })
+    }
+
     async fn subscribe_initial(
         provider: Arc<dyn LiveDataProvider>,
         subscriptions: &[SubscriptionDataConfig],
@@ -1421,6 +1505,7 @@ impl LiveSubscriptionSet {
             senders,
             dispatcher,
             last_synced_ids: None,
+            poll_cursor: 0,
         };
         for config in subscriptions {
             set.add(config.clone()).await?;
@@ -1653,6 +1738,78 @@ mod live_time_pulse_tests {
             pulses.next(rlean_core::DateTime::from_secs(101)),
             Some(rlean_core::DateTime::from_secs(101))
         );
+    }
+}
+
+#[cfg(test)]
+mod live_queue_fairness_tests {
+    use super::*;
+    use crossbeam_channel::unbounded;
+
+    fn heartbeat(time: i64) -> LivePoll {
+        LivePoll::Item(Box::new(LiveDataItem::Heartbeat(
+            rlean_core::DateTime::from_secs(time),
+        )))
+    }
+
+    fn polled_time(poll: LivePoll) -> rlean_core::DateTime {
+        match poll {
+            LivePoll::Item(item) => item.time(),
+            LivePoll::Idle => panic!("expected a queued item, got idle"),
+            LivePoll::StreamLost => panic!("expected a queued item, got a lost stream"),
+        }
+    }
+
+    #[test]
+    fn ready_subscriptions_are_polled_round_robin() {
+        let (hot_sender, hot_receiver) = unbounded();
+        let (other_sender, other_receiver) = unbounded();
+        hot_sender
+            .send(Ok(LiveDataItem::Heartbeat(
+                rlean_core::DateTime::from_secs(1),
+            )))
+            .unwrap();
+        hot_sender
+            .send(Ok(LiveDataItem::Heartbeat(
+                rlean_core::DateTime::from_secs(2),
+            )))
+            .unwrap();
+        other_sender
+            .send(Ok(LiveDataItem::Heartbeat(
+                rlean_core::DateTime::from_secs(99),
+            )))
+            .unwrap();
+
+        let receivers = [&hot_receiver, &other_receiver];
+        let mut cursor = 0;
+        assert_eq!(
+            polled_time(poll_live_receivers(&receivers, &mut cursor, Duration::ZERO)),
+            rlean_core::DateTime::from_secs(1)
+        );
+        assert_eq!(
+            polled_time(poll_live_receivers(&receivers, &mut cursor, Duration::ZERO)),
+            rlean_core::DateTime::from_secs(99),
+            "the second ready stream advances while the first still has backlog"
+        );
+        assert_eq!(
+            polled_time(poll_live_receivers(&receivers, &mut cursor, Duration::ZERO)),
+            rlean_core::DateTime::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn live_drain_stops_at_cycle_limit() {
+        let mut assembler = LiveSliceAssembler::new();
+        let mut additional_polls = 0;
+        let drained = drain_live_items(heartbeat(1), &mut assembler, 3, || {
+            additional_polls += 1;
+            heartbeat(1 + additional_polls as i64)
+        })
+        .unwrap();
+
+        assert_eq!(drained, 3);
+        assert_eq!(assembler.pending_len(), 3);
+        assert_eq!(additional_polls, 2);
     }
 }
 

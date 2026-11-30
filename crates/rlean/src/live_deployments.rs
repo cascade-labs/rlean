@@ -189,6 +189,9 @@ pub(crate) fn run_live_control(command: LiveSubcommand) -> Result<()> {
         LiveSubcommand::Portfolio { deploy_id } => {
             let dir = find_live_deployment_dir(&deploy_id)?;
             let metadata = read_live_deployment_metadata(&dir)?;
+            if metadata.command.iter().any(|arg| arg == "--no-verglas") {
+                return print_local_checkpoint_field(&dir, "portfolio");
+            }
             let run_id = metadata
                 .run_id
                 .unwrap_or_else(|| format!("live-{deploy_id}"));
@@ -197,6 +200,9 @@ pub(crate) fn run_live_control(command: LiveSubcommand) -> Result<()> {
         LiveSubcommand::Orders { deploy_id } => {
             let dir = find_live_deployment_dir(&deploy_id)?;
             let metadata = read_live_deployment_metadata(&dir)?;
+            if metadata.command.iter().any(|arg| arg == "--no-verglas") {
+                return print_local_checkpoint_field(&dir, "open_orders");
+            }
             let run_id = metadata
                 .run_id
                 .unwrap_or_else(|| format!("live-{deploy_id}"));
@@ -429,7 +435,7 @@ impl LiveStatusFilter {
 }
 
 fn live_engine_args(args: &RunArgs) -> Vec<String> {
-    container_runtime::runtime_engine_args(
+    let mut engine_args = container_runtime::runtime_engine_args(
         args.data_provider_historical.as_deref(),
         args.live_data_feed.as_deref(),
         args.brokerage.as_deref(),
@@ -441,7 +447,11 @@ fn live_engine_args(args: &RunArgs) -> Vec<String> {
         args.verbose,
         args.live_limits.live_max_slices,
         args.live_limits.live_max_runtime_seconds,
-    )
+    );
+    if args.no_verglas {
+        engine_args.push("--no-verglas".into());
+    }
+    engine_args
 }
 
 fn live_dir_name(datetime: chrono::DateTime<chrono::Utc>, strategy_name: &str) -> String {
@@ -1015,6 +1025,21 @@ fn print_catalog_checkpoint_field(run_id: &str, field: &str) -> Result<()> {
     })
 }
 
+fn print_local_checkpoint_field(deployment_dir: &Path, field: &str) -> Result<()> {
+    let path = deployment_dir.join("live-state.json");
+    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let state: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", path.display()))?;
+    let checkpoint = state
+        .get("checkpoint_json")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("no local live checkpoint in {}", path.display()))?;
+    let payload: serde_json::Value =
+        serde_json::from_str(checkpoint).context("parse local live checkpoint")?;
+    let value = payload.get(field).cloned().unwrap_or(serde_json::Value::Null);
+    print_json_value(&value)
+}
+
 fn print_tail(path: &Path, lines: usize) -> Result<()> {
     let mut file =
         File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -1268,6 +1293,7 @@ mod tests {
         let args = RunArgs {
             strategy: PathBuf::from("/tmp/strategy/main.py"),
             runtime: RuntimeArgs {
+                no_verglas: false,
                 data_provider_historical: Some("massive".to_string()),
                 live_data_feed: Some("tradier".to_string()),
                 brokerage: Some("http".to_string()),

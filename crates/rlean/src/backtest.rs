@@ -33,7 +33,11 @@ pub(crate) async fn run(mut args: RunArgs) -> Result<()> {
     }
 
     let global_config = config::GlobalConfig::load()?;
-    let verglas = connect_verglas(&global_config).await?;
+    let verglas = if args.no_verglas {
+        None
+    } else {
+        connect_verglas(&global_config).await?
+    };
     let (historical_provider, dropped_cache_writes) =
         historical_data_provider(&args, verglas.clone()).await?;
 
@@ -43,7 +47,7 @@ pub(crate) async fn run(mut args: RunArgs) -> Result<()> {
 fn run_containerized(args: RunArgs) -> Result<()> {
     let global = config::GlobalConfig::load()?;
     let image = container_runtime::default_image();
-    let engine_args = container_runtime::runtime_engine_args(
+    let mut engine_args = container_runtime::runtime_engine_args(
         args.data_provider_historical.as_deref(),
         args.live_data_feed.as_deref(),
         args.brokerage.as_deref(),
@@ -56,6 +60,9 @@ fn run_containerized(args: RunArgs) -> Result<()> {
         args.live_limits.live_max_slices,
         args.live_limits.live_max_runtime_seconds,
     );
+    if args.no_verglas {
+        engine_args.push("--no-verglas".into());
+    }
     let code = container_runtime::run_backtest_container(BacktestRunSpec {
         image: &image,
         pull: args.pull,

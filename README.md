@@ -152,8 +152,13 @@ factor values use the canonical decimal type.
 
 ## Live trading
 
-Backtest and live always run inside Docker containers that the host `rlean` CLI
-starts. The host must have Docker and a reachable Verglas gateway. The engine
+Backtest and live normally run inside Docker containers that the host `rlean` CLI
+starts. The host needs Docker; Verglas is optional when `--no-verglas` is passed.
+That mode queries the selected historical provider directly and stores live
+restart state in each deployment's durable `live-state.json` instead of the
+Verglas catalog. Custom-data subscriptions still require Verglas, so a direct
+strategy must supply its own point-in-time custom-data source.
+The engine
 image defaults to `ghcr.io/cascade-labs/rlean:latest` (override with
 `RLEAN_IMAGE`). Merges to `main` publish that image to GHCR.
 
@@ -161,7 +166,7 @@ image defaults to `ghcr.io/cascade-labs/rlean:latest` (override with
 rlean backtest ./my_strategy/main.py --data-provider-historical thetadata
 rlean live ./my_strategy/main.py \
   --live-data-feed tradier \
-  --brokerage http \
+  --brokerage agent \
   --brokerage-url http://host.docker.internal:5199
 ```
 
@@ -177,7 +182,7 @@ Pass `--brokerage <name>` (or `paper` for simulated fills) and select a
 `--live-data-feed`. For brokerages with multiple accounts, pass
 `--brokerage-account <account-id>`; the selected account is persisted with that
 deployment. Live data and brokerage operations use independent native
-connections. Use `--brokerage http --brokerage-url <URL>` for a private
+connections. Use `--brokerage agent --brokerage-url <URL>` for a private
 execution service implementing the
 [HTTP brokerage contract](docs/http-brokerage.md). From inside the container,
 reach host-side services via `host.docker.internal`. Strategy SDK calls create

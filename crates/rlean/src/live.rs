@@ -58,7 +58,11 @@ async fn run_live_foreground(args: LiveArgs) -> Result<()> {
     validate_strategy_path(&args.strategy)?;
 
     let global_config = config::GlobalConfig::load()?;
-    let verglas = connect_verglas(&global_config).await?;
+    let verglas = if args.no_verglas {
+        None
+    } else {
+        connect_verglas(&global_config).await?
+    };
     let custom_data_group = deploy_dir
         .as_ref()
         .and_then(|dir| dir.file_name())
@@ -126,9 +130,16 @@ async fn run_live_foreground(args: LiveArgs) -> Result<()> {
         .unwrap_or_else(|| format!("live-{}", uuid::Uuid::new_v4()));
     let deploy_started_at = chrono::Utc::now();
 
-    // The run catalog and the restart state it holds live in Verglas. Without a
-    // gateway the deploy publishes no run rows and always starts flat, exactly
-    // like its first ever deployment.
+    // Verglas is optional. A direct-provider deployment persists independent
+    // account and framework insight snapshots in its own durable bind mount.
+    let local_state = if verglas.is_none() {
+        let dir = deploy_dir
+            .as_deref()
+            .context("direct-provider live mode requires a deployment directory")?;
+        Some(crate::local_live_state::LocalLiveState::open(dir)?)
+    } else {
+        None
+    };
     let run_catalog = match verglas.clone() {
         Some(verglas) => Some(
             crate::run_catalog::RunCatalog::connect(
@@ -145,7 +156,10 @@ async fn run_live_foreground(args: LiveArgs) -> Result<()> {
         Some(verglas) => crate::run_catalog::RunCatalog::load_live_restore(verglas, &run_id)
             .await
             .context("load live restore state from Verglas")?,
-        None => None,
+        None => local_state
+            .as_ref()
+            .expect("direct live state opened")
+            .restore()?,
     };
     if let Some(run_catalog) = run_catalog.as_ref() {
         run_catalog.record_started().await?;
@@ -170,7 +184,17 @@ async fn run_live_foreground(args: LiveArgs) -> Result<()> {
             });
             (Some(stream_tx), Some(task))
         }
-        None => (None, None),
+        None => {
+            let mut state = local_state.expect("direct live state opened");
+            let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(256);
+            let task = tokio::spawn(async move {
+                while let Some(update) = stream_rx.recv().await {
+                    state.record(update)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            (Some(stream_tx), Some(task))
+        }
     };
 
     let strategy_path = args.strategy.clone();

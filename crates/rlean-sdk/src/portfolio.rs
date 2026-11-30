@@ -314,6 +314,12 @@ impl PortfolioView {
         self.hold_stock()
     }
 
+    /// Snapshot every brokerage/engine holding for live restart reconciliation.
+    #[pyo3(name = "holdings")]
+    fn py_holdings(&self) -> Vec<SecurityHoldingView> {
+        self.holdings()
+    }
+
     #[pyo3(name = "__getitem__")]
     fn py_getitem(&self, symbol: crate::securities::SymbolHandle) -> SecurityHoldingView {
         self.holding(symbol.inner())

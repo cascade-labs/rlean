@@ -3,10 +3,15 @@
 //! The host `rlean` CLI never runs the engine natively for those modes; it
 //! validates Docker + Verglas, ensures the image, and spawns containers.
 
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use reqwest::blocking::Client;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::config::{self, GlobalConfig};
 
@@ -28,7 +33,149 @@ pub(crate) fn ensure_environment(global: &GlobalConfig) -> Result<()> {
     if let Some(settings) = config::verglas_settings(global)? {
         ensure_verglas(&settings)?;
     }
+    sync_quantconnect_object_store(global)?;
     Ok(())
+}
+
+/// Mirror configured QuantConnect Object Store artifacts into rlean's durable
+/// host store before a container starts. The strategy sees the same key through
+/// `self.object_store`, while credentials remain on the host and are never
+/// passed into the algorithm container.
+fn sync_quantconnect_object_store(global: &GlobalConfig) -> Result<()> {
+    // `rlean` enters here from its Tokio main runtime, while reqwest's blocking
+    // client creates and destroys a private runtime. Keep that client on a
+    // plain scoped thread so its runtime is never dropped inside Tokio.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| sync_quantconnect_object_store_blocking(global))
+            .join()
+            .map_err(|_| anyhow::anyhow!("QuantConnect Object Store sync thread panicked"))?
+    })
+}
+
+fn sync_quantconnect_object_store_blocking(global: &GlobalConfig) -> Result<()> {
+    let qc = global.get_provider("quantconnect");
+    let Some(user_id) = qc.get("user_id").filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let Some(api_token) = qc.get("api_token").filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let Some(organization_id) = qc.get("organization_id").filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let keys: Vec<String> = qc
+        .get("object_store_keys")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let root = config::rlean_dir()?.join("object-store");
+    if keys
+        .iter()
+        .all(|key| root.join(key.trim_start_matches('/')).is_file())
+    {
+        // Cloud is the bootstrap source. Once live training has advanced the
+        // local artifact, never replace it with an older backtest snapshot on
+        // an ordinary restart. Operators can delete the local key to reseed.
+        return Ok(());
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build QuantConnect Object Store client")?;
+    let mut payload = json!({"organizationId": organization_id, "keys": keys});
+    let mut response = quantconnect_post(&client, user_id, api_token, "object/get", &payload)?;
+    for _ in 0..100 {
+        if response
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+        {
+            break;
+        }
+        let Some(job_id) = response.get("jobId").cloned() else {
+            bail!("QuantConnect Object Store response had neither a URL nor a job ID");
+        };
+        std::thread::sleep(Duration::from_secs(3));
+        payload = json!({"organizationId": organization_id, "jobId": job_id});
+        response = quantconnect_post(&client, user_id, api_token, "object/get", &payload)?;
+    }
+    let url = response
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .context("timed out waiting for QuantConnect Object Store download")?;
+    let bytes = client
+        .get(url)
+        .send()
+        .context("download QuantConnect Object Store archive")?
+        .error_for_status()
+        .context("QuantConnect Object Store archive request failed")?
+        .bytes()
+        .context("read QuantConnect Object Store archive")?;
+    std::fs::create_dir_all(&root)?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .context("open QuantConnect Object Store archive")?;
+    for index in 0..archive.len() {
+        let mut member = archive.by_index(index)?;
+        if member.is_dir() {
+            continue;
+        }
+        let relative = member
+            .enclosed_name()
+            .context("unsafe path in QuantConnect Object Store archive")?;
+        let destination = root.join(relative);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temporary = destination.with_extension("rlean-sync-tmp");
+        let mut data = Vec::with_capacity(member.size() as usize);
+        member.read_to_end(&mut data)?;
+        std::fs::write(&temporary, data)?;
+        std::fs::rename(&temporary, &destination)?;
+    }
+    Ok(())
+}
+
+fn quantconnect_post(
+    client: &Client,
+    user_id: &str,
+    api_token: &str,
+    endpoint: &str,
+    payload: &Value,
+) -> Result<Value> {
+    let timestamp = chrono::Utc::now().timestamp().to_string();
+    let password = format!(
+        "{:x}",
+        Sha256::digest(format!("{api_token}:{timestamp}").as_bytes())
+    );
+    let response = client
+        .post(format!("https://www.quantconnect.com/api/v2/{endpoint}"))
+        .header("Timestamp", timestamp)
+        .header("User-Agent", concat!("rlean/", env!("CARGO_PKG_VERSION")))
+        .basic_auth(user_id, Some(password))
+        .json(payload)
+        .send()
+        .with_context(|| format!("call QuantConnect {endpoint}"))?
+        .error_for_status()
+        .with_context(|| format!("QuantConnect {endpoint} request failed"))?;
+    let body: Value = response
+        .json()
+        .with_context(|| format!("parse QuantConnect {endpoint} response"))?;
+    if body.get("success").and_then(Value::as_bool) != Some(true) {
+        bail!("QuantConnect {endpoint} returned an unsuccessful response");
+    }
+    Ok(body)
 }
 
 pub(crate) fn ensure_docker() -> Result<()> {
@@ -118,7 +265,12 @@ pub(crate) struct BacktestRunSpec<'a> {
 
 /// Run a finite backtest container; stream stdout/stderr; return exit code.
 pub(crate) fn run_backtest_container(spec: BacktestRunSpec<'_>) -> Result<i32> {
-    ensure_environment(spec.global)?;
+    let no_verglas = spec.engine_args.iter().any(|arg| arg == "--no-verglas");
+    if no_verglas {
+        ensure_docker()?;
+    } else {
+        ensure_environment(spec.global)?;
+    }
     ensure_image(spec.image, spec.pull)?;
 
     let strategy_file = std::fs::canonicalize(spec.strategy_file)
@@ -131,8 +283,10 @@ pub(crate) fn run_backtest_container(spec: BacktestRunSpec<'_>) -> Result<i32> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid strategy file name"))?;
     let config_file = write_container_config(spec.global)?;
+    let object_store_dir = config::rlean_dir()?.join("object-store");
+    std::fs::create_dir_all(&object_store_dir)?;
 
-    let mut args = base_run_args(spec.image, spec.global)?;
+    let mut args = base_run_args(spec.image, spec.global, no_verglas)?;
     args.push("--rm".into());
     args.extend([
         "-v".into(),
@@ -141,6 +295,12 @@ pub(crate) fn run_backtest_container(spec: BacktestRunSpec<'_>) -> Result<i32> {
     args.extend([
         "-v".into(),
         format!("{}:/root/.rlean/config:ro", config_file.display()),
+    ]);
+    args.extend([
+        "-v".into(),
+        format!("{}:/data/object-store", object_store_dir.display()),
+        "-e".into(),
+        "RLEAN_OBJECT_STORE_DIR=/data/object-store".into(),
     ]);
     args.push(spec.image.to_owned());
     args.push("backtest".into());
@@ -172,7 +332,12 @@ pub(crate) struct LiveRunSpec<'a> {
 
 /// Start a detached live container. Returns the container id.
 pub(crate) fn run_live_container(spec: LiveRunSpec<'_>) -> Result<String> {
-    ensure_environment(spec.global)?;
+    let no_verglas = spec.engine_args.iter().any(|arg| arg == "--no-verglas");
+    if no_verglas {
+        ensure_docker()?;
+    } else {
+        ensure_environment(spec.global)?;
+    }
     ensure_image(spec.image, spec.pull)?;
 
     let name = live_container_name(spec.deploy_id);
@@ -191,8 +356,10 @@ pub(crate) fn run_live_container(spec: LiveRunSpec<'_>) -> Result<String> {
     let deployment_dir = std::fs::canonicalize(spec.deployment_dir)
         .with_context(|| format!("canonicalize {}", spec.deployment_dir.display()))?;
     let config_file = write_container_config(spec.global)?;
+    let object_store_dir = config::rlean_dir()?.join("object-store");
+    std::fs::create_dir_all(&object_store_dir)?;
 
-    let mut args = base_run_args(spec.image, spec.global)?;
+    let mut args = base_run_args(spec.image, spec.global, no_verglas)?;
     args.extend([
         "-d".into(),
         "--restart".into(),
@@ -207,6 +374,12 @@ pub(crate) fn run_live_container(spec: LiveRunSpec<'_>) -> Result<String> {
     args.extend([
         "-v".into(),
         format!("{}:/root/.rlean/config:ro", config_file.display()),
+    ]);
+    args.extend([
+        "-v".into(),
+        format!("{}:/data/object-store", object_store_dir.display()),
+        "-e".into(),
+        "RLEAN_OBJECT_STORE_DIR=/data/object-store".into(),
     ]);
     args.push(spec.image.to_owned());
     args.push("live".into());
@@ -376,7 +549,7 @@ fn verglas_run_args(settings: Option<&config::VerglasSettings>, host_network: bo
     args
 }
 
-fn base_run_args(image: &str, global: &GlobalConfig) -> Result<Vec<String>> {
+fn base_run_args(image: &str, global: &GlobalConfig, no_verglas: bool) -> Result<Vec<String>> {
     let _ = image;
     let mut args = vec!["run".into()];
     if container_uses_host_network() {
@@ -387,10 +560,12 @@ fn base_run_args(image: &str, global: &GlobalConfig) -> Result<Vec<String>> {
             "host.docker.internal:host-gateway".into(),
         ]);
     }
-    args.extend(verglas_run_args(
-        config::verglas_settings(global)?.as_ref(),
-        container_uses_host_network(),
-    ));
+    if !no_verglas {
+        args.extend(verglas_run_args(
+            config::verglas_settings(global)?.as_ref(),
+            container_uses_host_network(),
+        ));
+    }
     if let Some(api_key) = unusual_whales_api_key(global) {
         args.extend(["-e".into(), format!("UNUSUALWHALES_KEY={api_key}")]);
     }

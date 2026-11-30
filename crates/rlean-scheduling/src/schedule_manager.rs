@@ -105,7 +105,7 @@ fn trigger_times(
         return result;
     };
     while date <= last_date {
-        if date_rule.applies_on(date) {
+        if date_rule.applies_on_with_market_hours(date, market_hours_database) {
             if let Some(trigger) = trigger_time(time_rule, date, market_hours_database) {
                 if trigger > after && trigger <= through {
                     result.push(trigger);
@@ -143,6 +143,13 @@ fn trigger_time(
                 .map(DateTime::from)
                 .map(|open| open + TimeSpan::from_mins(*minutes_after_open))
         }
+        TimeRule::AfterMarketOpenForSymbol {
+            symbol,
+            minutes_after_open,
+        } => market_hours_database
+            .exchange_hours(symbol)
+            .session_bounds(date)
+            .map(|(open, _)| open + TimeSpan::from_mins(*minutes_after_open)),
         TimeRule::Every(interval) if interval.nanos > 0 => {
             let midnight = DateTime::from(date.and_hms_opt(0, 0, 0)?);
             let elapsed = (midnight - DateTime::EPOCH).nanos;

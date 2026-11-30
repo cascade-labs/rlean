@@ -1,7 +1,7 @@
 use chrono::TimeZone;
 use rlean_algorithm::qc_algorithm::{AccountType, BrokerageName, QcAlgorithm};
 use rlean_core::{Market, OptionRight, OptionStyle, Resolution, Symbol, SymbolOptionsExt};
-use rlean_orders::{Order, OrderStatus, TimeInForce};
+use rlean_orders::{ComboLegDetails, Order, OrderStatus, TimeInForce};
 use rust_decimal_macros::dec;
 
 fn tradier_algorithm() -> QcAlgorithm {
@@ -198,6 +198,41 @@ fn tradier_accepts_supported_index_option_orders() {
 }
 
 #[test]
+fn tradier_accepts_atomic_spxw_credit_vertical() {
+    let mut algorithm = tradier_algorithm();
+    let underlying = Symbol::create_index("SPXW", &Market::usa());
+    let expiry = chrono::NaiveDate::from_ymd_opt(2026, 1, 16).unwrap();
+    let short = Symbol::create_index_option_osi(
+        underlying.clone(),
+        dec!(4500),
+        expiry,
+        OptionRight::Call,
+        OptionStyle::European,
+        &Market::usa(),
+    );
+    let long = Symbol::create_index_option_osi(
+        underlying,
+        dec!(4510),
+        expiry,
+        OptionRight::Call,
+        OptionStyle::European,
+        &Market::usa(),
+    );
+    let ticket = algorithm.combo_limit_order(
+        &short,
+        dec!(-1),
+        dec!(1.25),
+        vec![
+            ComboLegDetails::new(short.clone(), dec!(-1), 101),
+            ComboLegDetails::new(long, dec!(1), 102),
+        ],
+    );
+
+    assert_eq!(ticket.status(), OrderStatus::New);
+    assert_eq!(ticket.order().combo_legs.len(), 2);
+}
+
+#[test]
 fn tradier_algorithm_uses_published_pass_through_fee_model_for_options() {
     let algorithm = tradier_algorithm();
     let underlying = Symbol::create_equity("SPY", &Market::usa());
@@ -213,8 +248,8 @@ fn tradier_algorithm_uses_published_pass_through_fee_model_for_options() {
 
     let fee = algorithm.order_fee(&order, dec!(1.25));
 
-    // 10 contracts: clearing 0.775 + ORF/reporting 0.254 = 1.029
-    assert_eq!(fee.amount, dec!(1.029));
+    // 10 contracts: clearing 0.775 + ORF 0.20 + reporting rounded to 0.06.
+    assert_eq!(fee.amount, dec!(1.035));
 }
 
 fn ny_time(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> rlean_core::DateTime {

@@ -9,6 +9,7 @@ pub mod interrupt;
 pub mod lifecycle;
 pub mod market_data;
 pub mod native_bridge;
+pub mod object_store;
 pub mod options;
 pub mod orders;
 pub mod portfolio;

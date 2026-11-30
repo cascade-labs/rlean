@@ -28,6 +28,7 @@ mod container_runtime;
 mod data_cmd;
 mod init;
 mod live;
+mod local_live_state;
 mod live_deployments;
 mod project;
 mod research;
@@ -185,7 +186,7 @@ mod tests {
             "--live-data-feed",
             "tradier",
             "--brokerage",
-            "fidelity",
+            "agent",
             "--brokerage-url",
             "http://127.0.0.1:5199",
             "--brokerage-account",
@@ -198,7 +199,7 @@ mod tests {
                 assert!(args.command.is_none());
                 assert_eq!(args.strategy.as_deref(), Some(Path::new("main.py")));
                 assert_eq!(args.live_data_feed.as_deref(), Some("tradier"));
-                assert_eq!(args.brokerage.as_deref(), Some("fidelity"));
+                assert_eq!(args.brokerage.as_deref(), Some("agent"));
                 assert_eq!(args.brokerage_url.as_deref(), Some("http://127.0.0.1:5199"));
                 assert_eq!(args.brokerage_account.as_deref(), Some("account-1234"));
             }

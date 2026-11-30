@@ -20,6 +20,8 @@ pub struct LiveSliceAssembler {
     last_frontier: Option<DateTime>,
     fill_forward_subscriptions: HashMap<u64, SubscriptionDataConfig>,
     last_market_data: HashMap<FillForwardKey, LiveDataItem>,
+    published_market_frontiers: HashMap<FillForwardKey, DateTime>,
+    published_fill_forwards: HashSet<FillForwardKey>,
 }
 
 impl LiveSliceAssembler {
@@ -37,8 +39,8 @@ impl LiveSliceAssembler {
     /// C# LEAN applies `FillForwardEnumerator` to each subscription before the
     /// time-slice synchronizer. Live provider streams are asynchronous, so the
     /// equivalent here is to retain the last completed bar for every active
-    /// fill-forward subscription and add its current clone to a slice driven by
-    /// another subscription.
+    /// fill-forward subscription and publish a clone only at a new resolution
+    /// boundary. Cached security prices do not constitute new Slice data.
     pub fn set_subscriptions<'a>(
         &mut self,
         subscriptions: impl IntoIterator<Item = &'a SubscriptionDataConfig>,
@@ -99,15 +101,61 @@ impl LiveSliceAssembler {
         }
 
         let mut slice = Slice::new(frontier);
+        // Provider batches can arrive out of order. A late copy must neither
+        // overwrite this batch's newer bar nor replay an already emitted bar.
+        due.sort_by_key(LiveDataItem::end_time);
+        let mut discarded_market_bars = 0usize;
         for item in due {
+            if market_data_key(&item).is_some_and(|key| {
+                self.published_market_frontiers
+                    .get(&key)
+                    .is_some_and(|published| {
+                        item.end_time() < *published
+                            || (item.end_time() == *published
+                                && !self.published_fill_forwards.contains(&key))
+                    })
+            }) {
+                discarded_market_bars += 1;
+                continue;
+            }
+            // A provider bar may arrive just after a different subscription
+            // caused this minute to be filled forward. Permit that real bar
+            // to replace the synthetic value once, never the reverse.
+            if let Some(key) = market_data_key(&item) {
+                self.published_fill_forwards.remove(&key);
+            }
             self.remember_market_data(&item);
             item.add_to_slice(&mut slice);
+        }
+        if discarded_market_bars > 0 {
+            tracing::debug!(
+                discarded_market_bars,
+                "discarded duplicate or late completed live bars"
+            );
         }
         if !slice.has_data {
             return None;
         }
 
         self.add_fill_forward_data(&mut slice, frontier);
+        for bar in slice.bars.values() {
+            self.published_market_frontiers.insert(
+                FillForwardKey {
+                    sid: bar.symbol.id.sid,
+                    tick_type: TickType::Trade,
+                },
+                bar.end_time,
+            );
+        }
+        for bar in slice.quote_bars.values() {
+            self.published_market_frontiers.insert(
+                FillForwardKey {
+                    sid: bar.symbol.id.sid,
+                    tick_type: TickType::Quote,
+                },
+                bar.end_time,
+            );
+        }
         Some(slice)
     }
 
@@ -144,7 +192,7 @@ impl LiveSliceAssembler {
         }
     }
 
-    fn add_fill_forward_data(&self, slice: &mut Slice, frontier: DateTime) {
+    fn add_fill_forward_data(&mut self, slice: &mut Slice, frontier: DateTime) {
         for config in self.fill_forward_subscriptions.values() {
             let sid = config.symbol.id.sid;
             let already_present = match config.tick_type {
@@ -163,8 +211,30 @@ impl LiveSliceAssembler {
             let Some(fill) = fill_forward_item(config, previous, frontier) else {
                 continue;
             };
+            if self
+                .published_market_frontiers
+                .get(&key)
+                .is_some_and(|published| fill.end_time() <= *published)
+            {
+                continue;
+            }
             fill.add_to_slice(slice);
+            self.published_fill_forwards.insert(key);
         }
+    }
+}
+
+fn market_data_key(item: &LiveDataItem) -> Option<FillForwardKey> {
+    match item {
+        LiveDataItem::TradeBar(bar) => Some(FillForwardKey {
+            sid: bar.symbol.id.sid,
+            tick_type: TickType::Trade,
+        }),
+        LiveDataItem::QuoteBar(bar) => Some(FillForwardKey {
+            sid: bar.symbol.id.sid,
+            tick_type: TickType::Quote,
+        }),
+        _ => None,
     }
 }
 
@@ -194,13 +264,11 @@ fn fill_forward_item(
     {
         return None;
     }
-    // Another stream can arrive between resolution boundaries. The latest
-    // completed market bar is still the current value for that subscription,
-    // so expose it in the cross-stream Slice without manufacturing a new
-    // timestamp. This is the live equivalent of LEAN's subscription
-    // synchronizer consuming the current fill-forward enumerator value.
+    // LEAN retains the security's price between boundaries without yielding
+    // the same completed bar again. Re-emission corrupts rolling indicators
+    // and makes a five-bar window mean five callbacks rather than five minutes.
     if steps == 0 {
-        return Some(previous.clone());
+        return None;
     }
 
     match previous {

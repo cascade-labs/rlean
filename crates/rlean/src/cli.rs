@@ -69,6 +69,10 @@ pub(crate) enum Command {
 
 #[derive(clap::Args, Clone)]
 pub(crate) struct RuntimeArgs {
+    /// Query providers directly and keep no Verglas cache or catalog connection.
+    #[arg(long, default_value_t = false)]
+    pub(crate) no_verglas: bool,
+
     // ── Data ─────────────────────────────────────────────────────────────────
     /// Historical market-data provider. Provider responses are normalized to
     /// rlean's canonical tables and cached through Verglas before consumption.
@@ -81,13 +85,13 @@ pub(crate) struct RuntimeArgs {
     pub(crate) live_data_feed: Option<String>,
 
     /// Execution brokerage for live runs. Use "paper" for local simulated
-    /// fills, or a native brokerage such as "tradier" for live orders. This
+    /// fills, "agent" for an external broker agent, or "tradier" for native orders. This
     /// is independent from --live-data-feed.
     #[arg(long, env = "RLEAN_BROKERAGE")]
     pub(crate) brokerage: Option<String>,
 
     /// Base URL implementing rlean's HTTP brokerage contract. Required when
-    /// --brokerage http is selected.
+    /// --brokerage agent is selected.
     #[arg(long, env = "RLEAN_BROKERAGE_URL")]
     pub(crate) brokerage_url: Option<String>,
 

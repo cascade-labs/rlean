@@ -175,9 +175,14 @@ impl UniverseSettingsHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DateRule {
     EveryDay,
+    WeekStart,
+    WeekEnd {
+        symbol: Option<Symbol>,
+        days_offset: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +192,10 @@ pub enum TimeRule {
         minute: u32,
     },
     AfterMarketOpen {
+        minutes_after_open: i64,
+    },
+    AfterMarketOpenForSymbol {
+        symbol: Symbol,
         minutes_after_open: i64,
     },
     BeforeMarketClose {
@@ -221,6 +230,25 @@ impl DateRulesHandle {
     pub fn every_day(&self) -> DateRuleHandle {
         DateRuleHandle::new(DateRule::EveryDay)
     }
+
+    pub fn week_start(&self) -> DateRuleHandle {
+        DateRuleHandle::new(DateRule::WeekStart)
+    }
+
+    pub fn week_end(
+        &self,
+        symbol: Option<Symbol>,
+        days_offset: i64,
+    ) -> Result<DateRuleHandle, String> {
+        let days_offset = u8::try_from(days_offset)
+            .ok()
+            .filter(|offset| *offset <= 6)
+            .ok_or_else(|| "DateRules.WeekEnd() : Offset must be between 0 and 6".to_string())?;
+        Ok(DateRuleHandle::new(DateRule::WeekEnd {
+            symbol,
+            days_offset,
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +280,36 @@ impl TimeRulesHandle {
         TimeRuleHandle::new(TimeRule::AfterMarketOpen { minutes_after_open })
     }
 
+    pub fn after_market_open_for_symbol(
+        &self,
+        symbol: crate::securities::SymbolHandle,
+        minutes_after_open: i64,
+    ) -> TimeRuleHandle {
+        TimeRuleHandle::new(TimeRule::AfterMarketOpenForSymbol {
+            symbol: symbol.into_inner(),
+            minutes_after_open,
+        })
+    }
+
+    pub fn before_market_open(&self, minutes_before_open: i64) -> TimeRuleHandle {
+        TimeRuleHandle::new(TimeRule::AfterMarketOpen {
+            minutes_after_open: -minutes_before_open,
+        })
+    }
+
+    pub fn after_market_close(
+        &self,
+        symbol: crate::securities::SymbolHandle,
+        minutes_after_close: i64,
+        extended_market_close: bool,
+    ) -> TimeRuleHandle {
+        TimeRuleHandle::new(TimeRule::BeforeMarketClose {
+            symbol: symbol.into_inner(),
+            minutes_before_close: -minutes_after_close,
+            extended_market_close,
+        })
+    }
+
     pub fn before_market_close(
         &self,
         symbol: crate::securities::SymbolHandle,
@@ -274,9 +332,46 @@ impl TimeRulesHandle {
 #[cfg(feature = "python")]
 #[pyo3::pymethods]
 impl DateRulesHandle {
-    #[pyo3(name = "every_day")]
-    fn py_every_day(&self) -> DateRuleHandle {
+    #[pyo3(name = "every_day", signature = (_symbol=None))]
+    fn py_every_day(&self, _symbol: Option<crate::securities::SymbolHandle>) -> DateRuleHandle {
         self.every_day()
+    }
+
+    #[pyo3(name = "week_start", signature = (_symbol=None))]
+    fn py_week_start(&self, _symbol: Option<crate::securities::SymbolHandle>) -> DateRuleHandle {
+        self.week_start()
+    }
+
+    #[pyo3(name = "week_end", signature = (symbol=None, days_offset=0))]
+    fn py_week_end(
+        &self,
+        symbol: Option<pyo3::Bound<'_, pyo3::PyAny>>,
+        mut days_offset: i64,
+    ) -> pyo3::PyResult<DateRuleHandle> {
+        use pyo3::types::PyAnyMethods;
+
+        let symbol = match symbol {
+            None => None,
+            Some(value) => {
+                if let Ok(handle) = value.extract::<crate::securities::SymbolHandle>() {
+                    Some(handle.into_inner())
+                } else if let Ok(offset) = value.extract::<i64>() {
+                    if days_offset != 0 {
+                        return Err(pyo3::exceptions::PyTypeError::new_err(
+                            "week_end accepts either (days_offset) or (symbol, days_offset)",
+                        ));
+                    }
+                    days_offset = offset;
+                    None
+                } else {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(
+                        "week_end first argument must be a Symbol or integer days_offset",
+                    ));
+                }
+            }
+        };
+        self.week_end(symbol, days_offset)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 }
 
@@ -288,9 +383,47 @@ impl TimeRulesHandle {
         self.at(hour, minute, second)
     }
 
-    #[pyo3(name = "after_market_open")]
-    fn py_after_market_open(&self, minutes_after_open: i64) -> TimeRuleHandle {
-        self.after_market_open(minutes_after_open)
+    #[pyo3(name = "after_market_open", signature = (symbol_or_minutes, minutes_after_open=None))]
+    fn py_after_market_open(
+        &self,
+        symbol_or_minutes: pyo3::Bound<'_, pyo3::PyAny>,
+        minutes_after_open: Option<i64>,
+    ) -> pyo3::PyResult<TimeRuleHandle> {
+        use pyo3::types::PyAnyMethods;
+
+        if let Ok(symbol) = symbol_or_minutes.extract::<crate::securities::SymbolHandle>() {
+            return Ok(self.after_market_open_for_symbol(
+                symbol,
+                minutes_after_open.unwrap_or(0),
+            ));
+        }
+        if let Ok(minutes) = symbol_or_minutes.extract::<i64>() {
+            if minutes_after_open.is_none() {
+                return Ok(self.after_market_open(minutes));
+            }
+        }
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "after_market_open accepts (minutes) or (symbol, minutes)",
+        ))
+    }
+
+    #[pyo3(name = "before_market_open", signature = (_symbol, minutes_before_open=0))]
+    fn py_before_market_open(
+        &self,
+        _symbol: crate::securities::SymbolHandle,
+        minutes_before_open: i64,
+    ) -> TimeRuleHandle {
+        self.before_market_open(minutes_before_open)
+    }
+
+    #[pyo3(name = "after_market_close", signature = (symbol, minutes_after_close=0, extended_market_close=false))]
+    fn py_after_market_close(
+        &self,
+        symbol: crate::securities::SymbolHandle,
+        minutes_after_close: i64,
+        extended_market_close: bool,
+    ) -> TimeRuleHandle {
+        self.after_market_close(symbol, minutes_after_close, extended_market_close)
     }
 
     #[pyo3(name = "before_market_close", signature = (symbol, minutes_before_close=0, extended_market_close=false))]

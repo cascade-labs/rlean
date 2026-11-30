@@ -423,17 +423,37 @@ impl TradierFeeModel {
     pub const OPTION_REPORTING_FEE: Price = dec!(0.0054);
     /// FINRA Trading Activity Fee, charged on option sales.
     pub const OPTION_SELL_TAF: Price = dec!(0.00279);
+    /// SEC regulatory fee per dollar sold.
+    pub const SEC_SELL_RATE: Price = dec!(0.00002060);
+    /// Tradier Pro Plus commission for a single-listed index option.
+    pub const INDEX_OPTION_COMMISSION: Price = dec!(0.10);
+    /// SPX/SPXW single-listed index exchange fee. SPXW is currently rlean's
+    /// supported index-option root, so this is intentionally specific rather
+    /// than pretending every index has the same venue charge.
+    pub const SPX_INDEX_OPTION_FEE: Price = dec!(0.60);
 
     /// Total pass-through cost for one option leg. The cap applies to the
     /// order, not the contract, so the fee cannot be expressed as a single
     /// per-contract rate.
-    fn option_order_fee(order: &Order) -> Price {
+    fn round_up_cent(value: Price) -> Price {
+        (value * dec!(100)).ceil() / dec!(100)
+    }
+
+    fn option_order_fee(params: &OrderFeeParameters<'_>) -> Price {
+        let order = params.order;
         let contracts = order.abs_quantity();
         let clearing = (contracts * Self::OPTION_CLEARING_FEE).min(Self::OPTION_CLEARING_FEE_MAX);
-        let mut fee =
-            clearing + contracts * (Self::OPTION_REGULATORY_FEE + Self::OPTION_REPORTING_FEE);
+        let mut fee = clearing
+            + Self::round_up_cent(contracts * Self::OPTION_REGULATORY_FEE)
+            + Self::round_up_cent(contracts * Self::OPTION_REPORTING_FEE);
         if order.direction() == OrderDirection::Sell {
-            fee += contracts * Self::OPTION_SELL_TAF;
+            fee += Self::round_up_cent(contracts * Self::OPTION_SELL_TAF);
+            fee += Self::round_up_cent(
+                contracts
+                    * params.contract_multiplier
+                    * params.security_price.max(Decimal::ZERO)
+                    * Self::SEC_SELL_RATE,
+            );
         }
         fee
     }
@@ -442,9 +462,15 @@ impl TradierFeeModel {
 impl FeeModel for TradierFeeModel {
     fn get_order_fee(&self, params: &OrderFeeParameters<'_>) -> OrderFee {
         match params.security_type {
-            SecurityType::Option | SecurityType::IndexOption => {
-                OrderFee::new(Self::option_order_fee(params.order), &params.quote_currency)
+            SecurityType::Option => {
+                OrderFee::new(Self::option_order_fee(params), &params.quote_currency)
             }
+            SecurityType::IndexOption => OrderFee::new(
+                Self::option_order_fee(params)
+                    + params.order.abs_quantity()
+                        * (Self::INDEX_OPTION_COMMISSION + Self::SPX_INDEX_OPTION_FEE),
+                &params.quote_currency,
+            ),
             _ => OrderFee::zero(),
         }
     }

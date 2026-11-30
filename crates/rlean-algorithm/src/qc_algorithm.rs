@@ -497,6 +497,25 @@ impl QcAlgorithm {
         )
     }
 
+    pub fn add_index(&mut self, ticker: &str, resolution: Resolution) -> Symbol {
+        let symbol = Symbol::create_index(ticker, &Market::usa());
+        self.add_equity_subscriptions(symbol.clone(), resolution, DataNormalizationMode::Raw);
+        self.cancel_pending_security_removal(&symbol);
+        if self.securities.contains(&symbol) {
+            return symbol;
+        }
+        let security = crate::securities::Security::new(
+            symbol.clone(),
+            resolution,
+            SymbolProperties::default(),
+            self.market_hours_database.exchange_hours(&symbol),
+            self.portfolio.holdings_store(),
+        );
+        self.initialize_security_models(&security);
+        self.securities.add(security);
+        symbol
+    }
+
     /// Equivalent to C# Lean's `AddEquity(..., DataNormalizationMode? dataNormalizationMode = null)`.
     /// When `normalization_mode` is `None`, the default `Adjusted` is used; the
     /// Python wrapper passes the configured `UniverseSettings.DataNormalizationMode`
@@ -563,6 +582,11 @@ impl QcAlgorithm {
                 self.add_crypto_future(&symbol.value, &market, resolution)
             }
             SecurityType::Option => {
+                self.ensure_option_security(&symbol, resolution);
+                symbol
+            }
+            SecurityType::Index => self.add_index(&symbol.value, resolution),
+            SecurityType::IndexOption => {
                 self.ensure_option_security(&symbol, resolution);
                 symbol
             }
@@ -1082,6 +1106,12 @@ impl QcAlgorithm {
     /// security's brokerage-selected buying-power model and the order-type
     /// price, including fees, before calling the external brokerage.
     pub fn validate_order_submission_buying_power(&self, order: &Order) -> Result<(), String> {
+        if matches!(
+            order.order_type,
+            OrderType::ComboMarket | OrderType::ComboLimit | OrderType::ComboLegLimit
+        ) {
+            return self.validate_combo_submission_buying_power(order);
+        }
         let Some(security) = self.securities.get(&order.symbol) else {
             return Err(format!(
                 "Insufficient buying power: security {} is not initialized",
@@ -1102,6 +1132,102 @@ impl QcAlgorithm {
         };
         let fee = self.order_fee(order, order_price).amount;
         self.validate_order_buying_power(order, order_price, fee)
+    }
+
+    /// Validate a defined-risk option combo as one payoff rather than charging
+    /// naked margin to its first leg. Tradier performs the authoritative buying
+    /// power check again during preview; this local check prevents obviously
+    /// unbounded or oversized groups from crossing the brokerage boundary.
+    fn validate_combo_submission_buying_power(&self, order: &Order) -> Result<(), String> {
+        if !(2..=4).contains(&order.combo_legs.len()) {
+            return Err("Combo buying-power validation requires 2 to 4 legs".to_string());
+        }
+        let group_quantity = order.quantity.abs();
+        if group_quantity.is_zero() {
+            return Err("Combo quantity cannot be zero".to_string());
+        }
+
+        // A pure close reduces every leg and therefore requires no new risk.
+        let closes_existing_group = order.combo_legs.iter().all(|leg| {
+            let holding = self.portfolio.get_holding(&leg.symbol).quantity;
+            let delta = leg.quantity * group_quantity;
+            !holding.is_zero()
+                && ((holding > Decimal::ZERO && delta < Decimal::ZERO)
+                    || (holding < Decimal::ZERO && delta > Decimal::ZERO))
+                && (holding + delta).abs() <= holding.abs()
+        });
+        if closes_existing_group {
+            return Ok(());
+        }
+
+        let mut strikes = Vec::with_capacity(order.combo_legs.len());
+        let mut call_slope = Decimal::ZERO;
+        for leg in &order.combo_legs {
+            let option = leg.symbol.option_symbol_id().ok_or_else(|| {
+                "Combo buying-power validation supports option legs only".to_string()
+            })?;
+            strikes.push(option.strike);
+            if option.right == OptionRight::Call {
+                call_slope += leg.quantity;
+            }
+        }
+        if call_slope < Decimal::ZERO {
+            return Err("Combo has unbounded upside loss".to_string());
+        }
+
+        strikes.sort();
+        strikes.dedup();
+        let mut evaluation_points = vec![Decimal::ZERO];
+        evaluation_points.extend(strikes.iter().copied());
+        if let Some(max_strike) = strikes.last() {
+            evaluation_points.push(*max_strike * dec!(2));
+        }
+        let entry_cash = match order.order_type {
+            OrderType::ComboLimit if order.quantity < Decimal::ZERO => {
+                order.limit_price.unwrap_or_default().abs()
+            }
+            OrderType::ComboLimit => -order.limit_price.unwrap_or_default().abs(),
+            // A market combo has no reliable local executable net price. The
+            // brokerage preview remains authoritative, but size against zero
+            // entry cash locally so max intrinsic loss cannot be understated by
+            // an invented credit.
+            OrderType::ComboMarket => Decimal::ZERO,
+            _ => return Err("Per-leg limit combos are not supported for live Tradier risk".into()),
+        };
+        let worst_pnl = evaluation_points
+            .into_iter()
+            .map(|spot| {
+                entry_cash
+                    + order
+                        .combo_legs
+                        .iter()
+                        .map(|leg| {
+                            let option = leg.symbol.option_symbol_id().expect("validated option");
+                            let intrinsic = match option.right {
+                                OptionRight::Call => (spot - option.strike).max(Decimal::ZERO),
+                                OptionRight::Put => (option.strike - spot).max(Decimal::ZERO),
+                            };
+                            leg.quantity * intrinsic
+                        })
+                        .sum::<Decimal>()
+            })
+            .min()
+            .unwrap_or_default();
+        let max_loss_per_group = (-worst_pnl).max(Decimal::ZERO)
+            * self.security_contract_multiplier(&order.combo_legs[0].symbol);
+        let fee = self
+            .order_fee(order, order.limit_price.unwrap_or_default())
+            .amount
+            .max(Decimal::ZERO);
+        let required = max_loss_per_group * group_quantity + fee;
+        let available = self.portfolio_value().max(Decimal::ZERO);
+        if required > available {
+            return Err(format!(
+                "Insufficient buying power for defined-risk combo {}: maximum loss {}, collateral available {}",
+                order.id, required, available
+            ));
+        }
+        Ok(())
     }
 
     // ─── Ordering ────────────────────────────────────────────────────────────
@@ -1179,12 +1305,32 @@ impl QcAlgorithm {
 
         if !matches!(
             order.order_type,
-            OrderType::Limit | OrderType::Market | OrderType::StopMarket | OrderType::StopLimit
+            OrderType::Limit
+                | OrderType::Market
+                | OrderType::StopMarket
+                | OrderType::StopLimit
+                | OrderType::ComboMarket
+                | OrderType::ComboLimit
         ) {
             return Some(format!(
                 "Tradier does not support {:?} orders",
                 order.order_type
             ));
+        }
+
+        if matches!(
+            order.order_type,
+            OrderType::ComboMarket | OrderType::ComboLimit
+        ) && (order.combo_legs.len() < 2
+            || order.combo_legs.len() > 4
+            || order.combo_legs.iter().any(|leg| {
+                !matches!(
+                    leg.symbol.security_type(),
+                    SecurityType::Option | SecurityType::IndexOption
+                )
+            }))
+        {
+            return Some("Tradier multileg orders require 2 to 4 option legs".to_string());
         }
 
         if !matches!(
@@ -1217,7 +1363,7 @@ impl QcAlgorithm {
 
         let holding_quantity = self.portfolio.get_holding(&order.symbol).quantity;
         let projected_quantity = holding_quantity + order.quantity;
-        if projected_quantity < dec!(0) {
+        if order.symbol.security_type() == SecurityType::Equity && projected_quantity < dec!(0) {
             if order.time_in_force == TimeInForce::GoodTilCanceled {
                 return Some(
                     "Tradier does not support GTC orders that leave a short position".into(),
@@ -1938,6 +2084,32 @@ impl QcAlgorithm {
         canonical
     }
 
+    /// Subscribe to an index-option chain such as SPXW while retaining SPX as
+    /// the priced underlying and SPXW as the OCC contract root.
+    pub fn add_index_option(
+        &mut self,
+        underlying_ticker: &str,
+        option_ticker: &str,
+        resolution: Resolution,
+    ) -> Symbol {
+        let underlying = self.add_index(underlying_ticker, resolution);
+        let canonical =
+            Symbol::create_canonical_option_with_ticker(&underlying, option_ticker, &Market::usa());
+        if !self
+            .option_subscriptions
+            .iter()
+            .any(|symbol| symbol.id.sid == canonical.id.sid)
+        {
+            self.option_subscriptions.push(canonical.clone());
+        }
+        self.option_subscription_resolutions
+            .insert(canonical.permtick.to_string(), resolution);
+        self.option_filters
+            .insert(canonical.permtick.to_string(), OptionFilter::default());
+        self.option_subscriptions_generation += 1;
+        canonical
+    }
+
     pub fn set_option_filter(&mut self, canonical: &Symbol, filter: OptionFilter) {
         self.option_filters
             .insert(canonical.permtick.to_string(), filter);
@@ -2016,7 +2188,11 @@ impl QcAlgorithm {
         // Add the underlying equity subscription if not already tracked.
         if let Some(ref u) = symbol.underlying {
             if !self.securities.contains(u) {
-                self.add_equity(&u.permtick, resolution);
+                if u.security_type() == SecurityType::Index {
+                    self.add_index(&u.permtick, resolution);
+                } else {
+                    self.add_equity(&u.permtick, resolution);
+                }
             }
             // C# Lean's `AddOptionContract` forces the underlying configs to Raw
             // (see `QCAlgorithm.AddOptionContract`).

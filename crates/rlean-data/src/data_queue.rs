@@ -1,5 +1,5 @@
 use crate::{FundamentalData, OptionChain, OrderBook, Slice, SubscriptionDataConfig};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use rlean_core::{DateTime, Resolution, Result, Symbol};
 use rlean_data_tables::{CustomDataPoint, MarginInterestRate, QuoteBar, Tick, TradeBar};
 use std::collections::HashMap;
@@ -168,6 +168,39 @@ impl LiveDataItem {
     }
 }
 
+/// Create a lazy-growing live subscription queue, following LEAN's per-subscription
+/// queue design instead of reserving a large fixed buffer for every symbol.
 pub fn live_data_channel() -> (Sender<Result<LiveDataItem>>, Receiver<Result<LiveDataItem>>) {
-    bounded(100_000)
+    crossbeam_channel::unbounded()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rlean_core::LeanError;
+
+    #[test]
+    fn live_data_channel_starts_empty_and_preserves_fifo_beyond_1024_items() {
+        let (sender, receiver) = live_data_channel();
+        assert_eq!(receiver.len(), 0);
+        assert_eq!(sender.capacity(), None);
+
+        const ITEM_COUNT: usize = 4_096;
+        for index in 0..ITEM_COUNT {
+            sender
+                .send(Err(LeanError::Internal(index.to_string())))
+                .expect("the unbounded queue should accept every item");
+        }
+
+        assert_eq!(receiver.len(), ITEM_COUNT);
+        for expected_index in 0..ITEM_COUNT {
+            let item = receiver.recv().expect("queued item should be available");
+            assert_eq!(
+                item.expect_err("test item carries a numbered error")
+                    .to_string(),
+                format!("Internal error: {expected_index}")
+            );
+        }
+        assert_eq!(receiver.len(), 0);
+    }
 }

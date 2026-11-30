@@ -9,7 +9,7 @@ use rlean_core::{
 };
 use rlean_data::{CustomDataQuery, SubscriptionDataConfig, SubscriptionDataKind};
 use rlean_orders::order::TimeInForce;
-use rlean_orders::OrderTicket;
+use rlean_orders::{ComboLegDetails, OrderTicket};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use std::cell::RefCell;
@@ -24,6 +24,7 @@ use crate::indicators::{
     MacdIndicator, MomentumPercentIndicator, RelativeStrengthIndex, SimpleMovingAverage,
     StandardDeviationIndicator,
 };
+use crate::object_store::ObjectStoreHandle;
 use crate::orders::{OrderTicketContext, OrderTicketHandle};
 use crate::portfolio::PortfolioView;
 use crate::scheduling::ScheduleManagerHandle;
@@ -33,6 +34,8 @@ use crate::securities::{
     SymbolHandle,
 };
 use crate::types::MovingAverageType;
+#[cfg(feature = "python")]
+use crate::universe::{DateRuleHandle, TimeRuleHandle};
 use crate::universe::{DateRulesHandle, TimeRulesHandle, UniverseSettings, UniverseSettingsHandle};
 
 fn f2d(value: f64) -> Decimal {
@@ -397,6 +400,10 @@ impl AlgorithmHandle {
         AlgorithmApi::new(&mut self.inner.lock().unwrap()).set_benchmark(&ticker);
     }
 
+    pub fn object_store_handle(&self) -> ObjectStoreHandle {
+        ObjectStoreHandle::from_environment()
+    }
+
     pub fn get_parameter(&self, key: String, default: Option<String>) -> Option<String> {
         self.runtime_services
             .runtime_parameters()
@@ -592,6 +599,31 @@ impl AlgorithmHandle {
         OptionSecurityHandle::new(symbol, self.inner.clone())
     }
 
+    pub fn add_index(&self, ticker: String, resolution: Resolution) -> SecurityHandle {
+        let symbol = self.inner.lock().unwrap().add_index(&ticker, resolution);
+        // An index is a non-tradable reference security. In live mode its first
+        // quote will seed the price before an index-option strategy can select
+        // contracts, so a startup history request is unnecessary. Some live
+        // data subscriptions (notably ThetaData's free tier) provide the live
+        // index feed but reject index history; attempting the generic security
+        // seed here therefore produces a noisy, harmless startup error.
+        SecurityHandle::with_algorithm(symbol, self.inner.clone())
+    }
+
+    pub fn add_index_option(
+        &self,
+        underlying_ticker: String,
+        option_ticker: String,
+        resolution: Resolution,
+    ) -> OptionSecurityHandle {
+        let symbol = self.inner.lock().unwrap().add_index_option(
+            &underlying_ticker,
+            &option_ticker,
+            resolution,
+        );
+        OptionSecurityHandle::new(symbol, self.inner.clone())
+    }
+
     pub fn add_option_contract(
         &self,
         symbol: SymbolHandle,
@@ -727,6 +759,66 @@ impl AlgorithmHandle {
             post_only,
         );
         OrderTicketHandle::from_ticket(ticket, self.order_ticket_context())
+    }
+
+    /// Submit an atomic net-price combo. Each tuple is `(symbol, signed_ratio)`;
+    /// positive ratios buy and negative ratios sell. A negative group quantity
+    /// denotes a credit order and a positive group quantity denotes a debit.
+    pub fn combo_limit_order(
+        &self,
+        legs: Vec<(SymbolHandle, f64)>,
+        quantity: f64,
+        limit_price: f64,
+    ) -> Result<OrderTicketHandle, String> {
+        let Some((primary, _)) = legs.first() else {
+            return Err("combo_limit_order requires at least one leg".to_string());
+        };
+        let primary = primary.inner().clone();
+        let details = legs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (symbol, ratio))| {
+                ComboLegDetails::new(symbol.inner().clone(), f2d(ratio), index as i64)
+            })
+            .collect();
+        let ticket = self.inner.lock().unwrap().combo_limit_order(
+            &primary,
+            f2d(quantity),
+            f2d(limit_price),
+            details,
+        );
+        Ok(OrderTicketHandle::from_ticket(
+            ticket,
+            self.order_ticket_context(),
+        ))
+    }
+
+    /// Submit an atomic market combo with signed leg ratios.
+    pub fn combo_market_order(
+        &self,
+        legs: Vec<(SymbolHandle, f64)>,
+        quantity: f64,
+    ) -> Result<OrderTicketHandle, String> {
+        let Some((primary, _)) = legs.first() else {
+            return Err("combo_market_order requires at least one leg".to_string());
+        };
+        let primary = primary.inner().clone();
+        let details = legs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (symbol, ratio))| {
+                ComboLegDetails::new(symbol.inner().clone(), f2d(ratio), index as i64)
+            })
+            .collect();
+        let ticket =
+            self.inner
+                .lock()
+                .unwrap()
+                .combo_market_order(&primary, f2d(quantity), details);
+        Ok(OrderTicketHandle::from_ticket(
+            ticket,
+            self.order_ticket_context(),
+        ))
     }
 
     pub fn stop_market_order(
@@ -954,6 +1046,11 @@ impl AlgorithmHandle {
         Self::default_algorithm()
     }
 
+    #[getter]
+    fn object_store(&self) -> ObjectStoreHandle {
+        self.object_store_handle()
+    }
+
     #[pyo3(name = "set_start_date")]
     fn py_set_start_date(&self, year: i32, month: u32, day: u32) {
         self.set_start_date(year, month, day);
@@ -1024,6 +1121,11 @@ impl AlgorithmHandle {
         self.portfolio()
     }
 
+    #[getter(transactions)]
+    fn py_transactions(&self) -> crate::orders::TransactionManagerHandle {
+        crate::orders::TransactionManagerHandle::new(self.order_ticket_context())
+    }
+
     #[getter(is_warming_up)]
     fn py_is_warming_up(&self) -> bool {
         self.is_warming_up()
@@ -1091,6 +1193,21 @@ impl AlgorithmHandle {
         resolution: crate::types::Resolution,
     ) -> OptionSecurityHandle {
         self.add_option(underlying_ticker, resolution.into())
+    }
+
+    #[pyo3(name = "add_index")]
+    fn py_add_index(&self, ticker: String, resolution: crate::types::Resolution) -> SecurityHandle {
+        self.add_index(ticker, resolution.into())
+    }
+
+    #[pyo3(name = "add_index_option")]
+    fn py_add_index_option(
+        &self,
+        underlying_ticker: String,
+        option_ticker: String,
+        resolution: crate::types::Resolution,
+    ) -> OptionSecurityHandle {
+        self.add_index_option(underlying_ticker, option_ticker, resolution.into())
     }
 
     #[pyo3(name = "add_option_contract")]
@@ -1194,6 +1311,27 @@ impl AlgorithmHandle {
             outside_regular_trading_hours,
             post_only,
         )
+    }
+
+    #[pyo3(name = "combo_limit_order")]
+    fn py_combo_limit_order(
+        &self,
+        legs: Vec<(SymbolHandle, f64)>,
+        quantity: f64,
+        limit_price: f64,
+    ) -> pyo3::PyResult<OrderTicketHandle> {
+        self.combo_limit_order(legs, quantity, limit_price)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyo3(name = "combo_market_order")]
+    fn py_combo_market_order(
+        &self,
+        legs: Vec<(SymbolHandle, f64)>,
+        quantity: f64,
+    ) -> pyo3::PyResult<OrderTicketHandle> {
+        self.combo_market_order(legs, quantity)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     #[pyo3(name = "stop_market_order", signature = (symbol, quantity, stop_price, time_in_force=None, outside_regular_trading_hours=false))]
@@ -1485,6 +1623,19 @@ impl AlgorithmHandle {
     #[getter(time_rules)]
     fn py_time_rules(&self) -> TimeRulesHandle {
         self.time_rules()
+    }
+
+    #[pyo3(name = "train")]
+    fn py_train(
+        &self,
+        date_rule: DateRuleHandle,
+        time_rule: TimeRuleHandle,
+        callback: pyo3::Py<pyo3::PyAny>,
+    ) {
+        self.schedule().on("Train", date_rule, time_rule, move || {
+            pyo3::Python::attach(|py| callback.bind(py).call0().map(|_| ()))
+                .map_err(|error| error.to_string())
+        });
     }
 }
 

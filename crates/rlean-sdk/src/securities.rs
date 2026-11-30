@@ -92,6 +92,22 @@ impl SecurityHandle {
             .unwrap_or(0.0)
     }
 
+    /// Current best bid, or `0.0` before a quote is available.
+    pub fn bid_price(&self) -> f64 {
+        self.algorithm
+            .as_ref()
+            .and_then(|algorithm| read_algorithm_security_bid_price(algorithm, &self.symbol).ok())
+            .unwrap_or(0.0)
+    }
+
+    /// Current best ask, or `0.0` before a quote is available.
+    pub fn ask_price(&self) -> f64 {
+        self.algorithm
+            .as_ref()
+            .and_then(|algorithm| read_algorithm_security_ask_price(algorithm, &self.symbol).ok())
+            .unwrap_or(0.0)
+    }
+
     /// Exchange-hours projection for the security's market.
     pub fn exchange(&self) -> SecurityExchangeView {
         let hours = rlean_core::MarketHoursDatabase::global().exchange_hours(&self.symbol);
@@ -125,6 +141,16 @@ impl SecurityHandle {
     #[getter(price)]
     fn py_price(&self) -> f64 {
         self.price()
+    }
+
+    #[getter(bid_price)]
+    fn py_bid_price(&self) -> f64 {
+        self.bid_price()
+    }
+
+    #[getter(ask_price)]
+    fn py_ask_price(&self) -> f64 {
+        self.ask_price()
     }
 
     #[getter(exchange)]
@@ -234,6 +260,15 @@ impl ExchangeHoursHandle {
             }
         }
     }
+
+    /// First regular-session market close strictly after `start`, expressed in
+    /// exchange-local time.
+    pub fn get_next_market_close(
+        &self,
+        start: chrono::NaiveDateTime,
+    ) -> Option<chrono::NaiveDateTime> {
+        self.hours.next_market_close(start)
+    }
 }
 
 #[cfg(feature = "python")]
@@ -248,6 +283,21 @@ impl ExchangeHoursHandle {
     ) -> bool {
         let _ = extended.unwrap_or(false);
         self.is_open(start, end)
+    }
+
+    #[pyo3(name = "get_next_market_close", signature = (start, extended=None))]
+    fn py_get_next_market_close(
+        &self,
+        start: chrono::NaiveDateTime,
+        extended: Option<bool>,
+    ) -> pyo3::PyResult<chrono::NaiveDateTime> {
+        // <DIV> LEAN can select an extended-hours close. Rlean exchange-hour
+        // calendars currently contain regular sessions only, so this argument
+        // does not change the result.
+        let _ = extended.unwrap_or(false);
+        self.get_next_market_close(start).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!("no market close found after {start}"))
+        })
     }
 }
 
@@ -736,6 +786,40 @@ pub fn read_algorithm_security_price(
     })
 }
 
+pub fn read_algorithm_security_bid_price(
+    algorithm: &Arc<Mutex<QcAlgorithm>>,
+    symbol: &Symbol,
+) -> Result<f64, SecurityProjectionError> {
+    let alg = algorithm.lock().unwrap();
+    let Some(security) = alg.securities.get(symbol) else {
+        return Err(SecurityProjectionError::UninitializedSecurity {
+            symbol_value: symbol.value.to_string(),
+        });
+    };
+    security.bid_price().to_f64().ok_or_else(|| {
+        SecurityProjectionError::PriceNotFloatRepresentable {
+            symbol_value: symbol.value.to_string(),
+        }
+    })
+}
+
+pub fn read_algorithm_security_ask_price(
+    algorithm: &Arc<Mutex<QcAlgorithm>>,
+    symbol: &Symbol,
+) -> Result<f64, SecurityProjectionError> {
+    let alg = algorithm.lock().unwrap();
+    let Some(security) = alg.securities.get(symbol) else {
+        return Err(SecurityProjectionError::UninitializedSecurity {
+            symbol_value: symbol.value.to_string(),
+        });
+    };
+    security.ask_price().to_f64().ok_or_else(|| {
+        SecurityProjectionError::PriceNotFloatRepresentable {
+            symbol_value: symbol.value.to_string(),
+        }
+    })
+}
+
 pub fn read_algorithm_security_leverage(
     algorithm: &Arc<Mutex<QcAlgorithm>>,
     symbol: &Symbol,
@@ -847,6 +931,29 @@ mod tests {
     }
 
     #[test]
+    fn exchange_hours_exposes_next_market_close_in_local_time() {
+        let hours = ExchangeHoursHandle {
+            hours: Arc::new(rlean_core::ExchangeHours::us_equity()),
+        };
+        let friday_close = hours
+            .get_next_market_close(
+                NaiveDate::from_ymd_opt(2024, 11, 29)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            friday_close,
+            NaiveDate::from_ymd_opt(2024, 11, 29)
+                .unwrap()
+                .and_hms_opt(13, 0, 0)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn security_projection_reads_live_algorithm_price() {
         let algorithm = Arc::new(Mutex::new(QcAlgorithm::new("test", dec!(100000))));
         let symbol = algorithm
@@ -869,6 +976,25 @@ mod tests {
             read_algorithm_security_price(&algorithm, &symbol).unwrap(),
             12.5
         );
+    }
+
+    #[test]
+    fn security_projection_reads_live_bid_and_ask() {
+        let algorithm = Arc::new(Mutex::new(QcAlgorithm::new("test", dec!(100000))));
+        let symbol = algorithm
+            .lock()
+            .unwrap()
+            .add_equity("JOBY", Resolution::Minute);
+        algorithm
+            .lock()
+            .unwrap()
+            .securities
+            .update_quote(&symbol, dec!(12.45), dec!(12.55));
+
+        let handle = SecurityHandle::with_algorithm(symbol, algorithm);
+        assert_eq!(handle.bid_price(), 12.45);
+        assert_eq!(handle.ask_price(), 12.55);
+        assert_eq!(handle.price(), 12.5);
     }
 
     #[test]

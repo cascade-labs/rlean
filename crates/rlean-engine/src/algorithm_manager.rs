@@ -7,7 +7,7 @@ use rlean_algorithm::lifecycle::{AlgorithmBridge, AlgorithmServices, OptionSubsc
 use rlean_algorithm::margin_call::{
     build_margin_call_context, MarginCallModel, MarginCallOrderRequest,
 };
-use rlean_algorithm::qc_algorithm::BrokerageModel;
+use rlean_algorithm::qc_algorithm::{BrokerageModel, BrokerageName};
 use rlean_alpha::AlphaAnalytics;
 use rlean_core::{
     DateTime, LeanError, MarketHoursDatabase, Price, Resolution, Result as LeanResult, TimeSpan,
@@ -15,7 +15,10 @@ use rlean_core::{
 use rlean_data::{Slice, SubscriptionDataConfig, SubscriptionDataKind};
 use rlean_data_tables::{Bar, QuoteBar, TradeBar, TradeBarData};
 use rlean_options::{get_exercise_quantity, is_auto_exercised, OptionContract};
-use rlean_orders::{order_processor::OrderProcessor, Order, OrderEvent, OrderType, SlippageModel};
+use rlean_orders::{
+    order_processor::OrderProcessor, Order, OrderEvent, OrderLegFill, OrderStatus, OrderType,
+    SlippageModel,
+};
 use rlean_statistics::{Trade, TradeBuilder};
 use rust_decimal_macros::dec;
 use std::collections::HashMap;
@@ -666,6 +669,118 @@ where
                 record_trade_fill(trade_builder, completed_trades, event, fee);
             }
         }
+        self.process_local_paper_combo_fills(
+            processor,
+            portfolio,
+            services,
+            all_order_events,
+            trade_builder,
+            completed_trades,
+            &quote_bars,
+            slice.time,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_local_paper_combo_fills(
+        &mut self,
+        processor: &OrderProcessor,
+        portfolio: &Arc<rlean_algorithm::portfolio::SecurityPortfolioManager>,
+        services: &mut dyn AlgorithmServices,
+        all_order_events: &mut Vec<OrderEvent>,
+        trade_builder: &mut TradeBuilder,
+        completed_trades: &mut Vec<Trade>,
+        quote_bars: &HashMap<u64, QuoteBar>,
+        time: DateTime,
+    ) {
+        let open_combos: Vec<Order> = processor
+            .transaction_manager
+            .get_open_orders()
+            .into_iter()
+            .filter(|order| {
+                matches!(
+                    order.order_type,
+                    OrderType::ComboMarket | OrderType::ComboLimit
+                )
+            })
+            .collect();
+        for order in open_combos {
+            let Some((net_price, leg_fills)) = executable_paper_combo(&order, quote_bars, time)
+            else {
+                continue;
+            };
+
+            let mut total_fee = dec!(0);
+            let mut fees = Vec::with_capacity(leg_fills.len());
+            for fill in &leg_fills {
+                let fee_order = Order::market(
+                    order.id,
+                    fill.symbol.clone(),
+                    fill.quantity,
+                    time,
+                    &order.tag,
+                );
+                let fee = self.algorithm.order_fee(&fee_order, fill.price);
+                fees.push(fee);
+                total_fee += fee;
+            }
+
+            let mut parent_event = if let Err(message) = self
+                .algorithm
+                .validate_order_buying_power(&order, net_price, total_fee)
+            {
+                OrderEvent::invalid(order.id, order.symbol.clone(), time, message)
+            } else {
+                for (fill, fee) in leg_fills.iter().zip(fees.iter().copied()) {
+                    let multiplier = self.algorithm.contract_multiplier_for_symbol(&fill.symbol);
+                    portfolio.apply_fill_with_multiplier(
+                        &fill.symbol,
+                        fill.price,
+                        fill.quantity,
+                        fee,
+                        multiplier,
+                    );
+                    let mut leg_event = OrderEvent::filled(
+                        order.id,
+                        fill.symbol.clone(),
+                        time,
+                        fill.price,
+                        fill.quantity,
+                    );
+                    leg_event.order_fee = fee;
+                    record_trade_fill(trade_builder, completed_trades, &leg_event, fee);
+                }
+                let mut event = OrderEvent::filled(
+                    order.id,
+                    order.symbol.clone(),
+                    time,
+                    net_price,
+                    order.quantity,
+                );
+                event.order_fee = total_fee;
+                event
+            };
+            parent_event.apply_order_fields(&order);
+            processor
+                .transaction_manager
+                .process_order_event(parent_event.clone());
+            if parent_event.status == OrderStatus::Filled {
+                if let Some(mut updated) = processor.transaction_manager.get_order(order.id) {
+                    updated.brokerage_fee += total_fee;
+                    updated.combo_leg_fills = leg_fills
+                        .iter()
+                        .map(|fill| OrderLegFill {
+                            symbol: fill.symbol.clone(),
+                            cumulative_filled_quantity: fill.quantity,
+                            average_fill_price: fill.price,
+                        })
+                        .collect();
+                    processor.transaction_manager.update_order(updated);
+                }
+            }
+            self.algorithm.on_order_event(&parent_event, services);
+            all_order_events.push(parent_event);
+        }
     }
 
     /// Match C# LEAN `FillModel.InternalMarketFill`: fine-resolution market
@@ -720,11 +835,12 @@ where
             return;
         };
 
-        let (positions, market_hours_database) = {
+        let (positions, market_hours_database, brokerage_name) = {
             let algorithm = algorithm_state.lock().unwrap();
             (
                 algorithm.get_option_positions(),
                 algorithm.market_hours_database.clone(),
+                algorithm.brokerage_model.brokerage,
             )
         };
         for position in positions {
@@ -748,6 +864,37 @@ where
             let mut contract = OptionContract::new(position.symbol.clone());
             contract.data.underlying_last_price = underlying_price;
             contract.data.last_price = dec!(0);
+
+            // Index options such as SPXW are cash-settled. Closing the option
+            // holding at intrinsic value produces the exact settlement cash
+            // flow for long and short contracts without manufacturing an
+            // untradeable SPX underlying position.
+            if position.symbol.security_type() == rlean_core::SecurityType::IndexOption {
+                let intrinsic =
+                    index_option_intrinsic(underlying_price, position.strike, position.right);
+                portfolio.apply_fill_with_multiplier(
+                    &position.symbol,
+                    intrinsic,
+                    -position.quantity,
+                    if intrinsic > dec!(0) && brokerage_name == BrokerageName::TradierBrokerage {
+                        // Tradier Pro Plus assignment/exercise is charged per
+                        // exercised leg, not per contract.
+                        dec!(5)
+                    } else {
+                        dec!(0)
+                    },
+                    dec!(100),
+                );
+                if intrinsic > dec!(0) {
+                    self.algorithm.on_assignment_order_event(
+                        contract,
+                        position.quantity,
+                        position.quantity < dec!(0),
+                        services,
+                    );
+                }
+                continue;
+            }
 
             if is_auto_exercised(underlying_price, position.strike, position.right) {
                 let exercise_quantity = get_exercise_quantity(
@@ -977,6 +1124,17 @@ where
     }
 }
 
+fn index_option_intrinsic(
+    underlying_price: Price,
+    strike: Price,
+    right: rlean_core::OptionRight,
+) -> Price {
+    match right {
+        rlean_core::OptionRight::Call => (underlying_price - strike).max(dec!(0)),
+        rlean_core::OptionRight::Put => (strike - underlying_price).max(dec!(0)),
+    }
+}
+
 fn trading_day_transition(
     previous: Option<chrono::NaiveDate>,
     incoming: chrono::NaiveDate,
@@ -999,6 +1157,71 @@ fn algorithm_local_date(
     algorithm_state
         .map(|state| state.lock().unwrap().local_date(utc_time))
         .unwrap_or_else(|| utc_time.to_tz(chrono_tz::America::New_York).date_naive())
+}
+
+#[derive(Debug, Clone)]
+struct PaperComboLegExecution {
+    symbol: rlean_core::Symbol,
+    quantity: rust_decimal::Decimal,
+    price: Price,
+}
+
+/// Price an atomic combo at executable quote sides. Signed leg ratios define
+/// buy/sell direction; the parent quantity magnitude scales the group while its
+/// sign denotes debit (>0) or credit (<0), matching rlean's Tradier adapter.
+fn executable_paper_combo(
+    order: &Order,
+    quote_bars: &HashMap<u64, QuoteBar>,
+    time: DateTime,
+) -> Option<(Price, Vec<PaperComboLegExecution>)> {
+    if time <= order.time || order.quantity.is_zero() || order.combo_legs.len() < 2 {
+        return None;
+    }
+    let group_quantity = order.quantity.abs();
+    let mut net_debit = dec!(0);
+    let mut fills = Vec::with_capacity(order.combo_legs.len());
+    for leg in &order.combo_legs {
+        let quantity = leg.quantity * group_quantity;
+        if quantity.is_zero() {
+            return None;
+        }
+        let quote = quote_bars.get(&leg.symbol.id.sid)?;
+        let price = if quantity > dec!(0) {
+            quote.ask.as_ref().map(|bar| bar.close)
+        } else {
+            quote.bid.as_ref().map(|bar| bar.close)
+        }?;
+        if price <= dec!(0) {
+            return None;
+        }
+        net_debit += price * leg.quantity;
+        fills.push(PaperComboLegExecution {
+            symbol: leg.symbol.clone(),
+            quantity,
+            price,
+        });
+    }
+
+    let executable = if order.quantity < dec!(0) {
+        -net_debit
+    } else {
+        net_debit
+    };
+    if executable < dec!(0) {
+        return None;
+    }
+    if order.order_type == OrderType::ComboLimit {
+        let limit = order.limit_price?.abs();
+        let fills_at_limit = if order.quantity < dec!(0) {
+            executable >= limit
+        } else {
+            executable <= limit
+        };
+        if !fills_at_limit {
+            return None;
+        }
+    }
+    Some((executable, fills))
 }
 
 /// Synthesize quote bars for option contracts from their chain bid/ask so the
@@ -1067,6 +1290,76 @@ fn extend_bars_with_option_contracts(
 mod trading_day_tests {
     use super::*;
 
+    fn combo_quote(symbol: rlean_core::Symbol, bid: i64, ask: i64) -> QuoteBar {
+        QuoteBar::new(
+            symbol,
+            DateTime::from_secs(2_000),
+            TimeSpan::ONE_MINUTE,
+            Some(Bar::from_price(rust_decimal::Decimal::new(bid, 2))),
+            Some(Bar::from_price(rust_decimal::Decimal::new(ask, 2))),
+            dec!(100),
+            dec!(100),
+        )
+    }
+
+    #[test]
+    fn paper_credit_combo_fills_atomically_at_short_bid_minus_long_ask() {
+        let short = rlean_core::Symbol::create_equity("SHORT", &rlean_core::Market::usa());
+        let long = rlean_core::Symbol::create_equity("LONG", &rlean_core::Market::usa());
+        let mut order = Order::market(
+            1,
+            short.clone(),
+            dec!(-3),
+            DateTime::from_secs(1_000),
+            "credit vertical",
+        );
+        order.order_type = OrderType::ComboLimit;
+        order.limit_price = Some(dec!(0.70));
+        order.combo_legs = vec![
+            rlean_orders::OrderLeg::new(short.clone(), dec!(-1), 0),
+            rlean_orders::OrderLeg::new(long.clone(), dec!(1), 1),
+        ];
+        let quotes = HashMap::from([
+            (short.id.sid, combo_quote(short.clone(), 95, 100)),
+            (long.id.sid, combo_quote(long.clone(), 20, 25)),
+        ]);
+
+        let (price, fills) =
+            executable_paper_combo(&order, &quotes, DateTime::from_secs(2_000)).unwrap();
+
+        assert_eq!(price, dec!(0.70));
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].quantity, dec!(-3));
+        assert_eq!(fills[0].price, dec!(0.95));
+        assert_eq!(fills[1].quantity, dec!(3));
+        assert_eq!(fills[1].price, dec!(0.25));
+    }
+
+    #[test]
+    fn paper_credit_combo_waits_when_executable_credit_misses_limit() {
+        let short = rlean_core::Symbol::create_equity("SHORT", &rlean_core::Market::usa());
+        let long = rlean_core::Symbol::create_equity("LONG", &rlean_core::Market::usa());
+        let mut order = Order::market(
+            1,
+            short.clone(),
+            dec!(-1),
+            DateTime::from_secs(1_000),
+            "credit vertical",
+        );
+        order.order_type = OrderType::ComboLimit;
+        order.limit_price = Some(dec!(0.75));
+        order.combo_legs = vec![
+            rlean_orders::OrderLeg::new(short.clone(), dec!(-1), 0),
+            rlean_orders::OrderLeg::new(long.clone(), dec!(1), 1),
+        ];
+        let quotes = HashMap::from([
+            (short.id.sid, combo_quote(short, 95, 100)),
+            (long.id.sid, combo_quote(long, 20, 25)),
+        ]);
+
+        assert!(executable_paper_combo(&order, &quotes, DateTime::from_secs(2_000)).is_none());
+    }
+
     #[test]
     fn midnight_utc_does_not_start_a_new_algorithm_day() {
         let state = Arc::new(Mutex::new(rlean_algorithm::qc_algorithm::QcAlgorithm::new(
@@ -1123,4 +1416,19 @@ mod trading_day_tests {
             !trading_day_transition(Some(date), date, true, DateTime::from_secs(2_000)).unwrap()
         );
     }
+}
+#[test]
+fn index_option_intrinsic_is_bounded_at_zero_for_calls_and_puts() {
+    assert_eq!(
+        index_option_intrinsic(dec!(6512), dec!(6500), rlean_core::OptionRight::Call),
+        dec!(12)
+    );
+    assert_eq!(
+        index_option_intrinsic(dec!(6488), dec!(6500), rlean_core::OptionRight::Put),
+        dec!(12)
+    );
+    assert_eq!(
+        index_option_intrinsic(dec!(6488), dec!(6500), rlean_core::OptionRight::Call),
+        dec!(0)
+    );
 }

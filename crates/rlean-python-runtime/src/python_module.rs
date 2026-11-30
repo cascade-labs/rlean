@@ -22,6 +22,8 @@ pub use algorithm_imports as AlgorithmImports;
 
 fn register_algorithm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<rlean_sdk::algorithm::AlgorithmHandle>()?;
+    m.add_class::<rlean_sdk::scheduling::ScheduledEventHandle>()?;
+    m.add_class::<rlean_sdk::object_store::ObjectStoreHandle>()?;
     m.add_class::<rlean_sdk::algorithm::BrokerageModelHandle>()?;
     m.add_class::<rlean_sdk::algorithm::FuncSecuritySeederHandle>()?;
     m.add_class::<rlean_sdk::algorithm::BrokerageModelSecurityInitializerHandle>()?;
@@ -105,6 +107,7 @@ fn register_options(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 fn register_orders(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<rlean_sdk::orders::OrderTicketHandle>()?;
+    m.add_class::<rlean_sdk::orders::TransactionManagerHandle>()?;
     m.add_class::<rlean_sdk::orders::OrderEventView>()?;
     Ok(())
 }
