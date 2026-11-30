@@ -89,18 +89,25 @@ pub(crate) enum BrokerageEvent {
 }
 
 /// Backoff schedule for retrying a failed order submission. Its length + 1 is
-/// the total number of submission attempts: with two delays the order is tried
-/// up to three times (initial submit, then a retry 5s later, then 15s later).
+/// the total number of submission attempts: with seven delays the order is tried
+/// up to eight times over about twelve minutes.
 /// A submission that still fails after the last delay goes terminally `Invalid`.
 ///
-/// The delays are deliberately short and few: a retryable brokerage response is
-/// most often a transient transport hiccup (e.g. a response-decode failure), so a
-/// couple of spaced-out retries recover it. Brokerage business rejections use
-/// `BrokerageOrderSubmission::Rejected` and go terminal immediately without
-/// entering this retry schedule.
-const SUBMIT_BACKOFF: [std::time::Duration; 2] = [
+/// The early retries recover transient transport hiccups (e.g. a response-decode
+/// failure). The later ones outlast a brokerage that needs minutes to become
+/// available again, such as an agent brokerage restarting or re-reading the
+/// account in a browser. Retries never block the live loop, and the stable
+/// client order id lets the brokerage deduplicate them. Brokerage business
+/// rejections use `BrokerageOrderSubmission::Rejected` and go terminal
+/// immediately without entering this retry schedule.
+const SUBMIT_BACKOFF: [std::time::Duration; 7] = [
     std::time::Duration::from_secs(5),
     std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(120),
+    std::time::Duration::from_secs(180),
+    std::time::Duration::from_secs(300),
 ];
 
 const CASH_SYNC_HOUR_ET: u32 = 7;
@@ -894,34 +901,52 @@ impl LiveBrokerageRouter {
                 );
             }
             BrokerageEvent::CashSnapshot { cash_balances } => {
-                let now = DateTime::now();
-                let cash = rlean_live::account_sync::settlement_cash(&cash_balances);
-                if let Some(portfolio) = portfolio {
-                    let previous_cash = *portfolio.cash.read();
-                    let previous_value = portfolio.total_portfolio_value();
-                    let delta = cash - previous_cash;
-                    *portfolio.cash.write() = cash;
-                    let material_threshold = previous_value.abs() * Decimal::new(2, 2);
-                    if delta.abs() > material_threshold {
-                        tracing::warn!(
-                            previous_cash = %previous_cash,
-                            brokerage_cash = %cash,
-                            delta = %delta,
-                            portfolio_value = %previous_value,
-                            "authoritative brokerage cash synchronization applied a material correction"
-                        );
-                    } else {
-                        tracing::info!(
-                            previous_cash = %previous_cash,
-                            brokerage_cash = %cash,
-                            delta = %delta,
-                            "authoritative brokerage cash synchronization applied"
-                        );
-                    }
-                }
-                self.cash_sync.request_succeeded(now);
+                self.apply_cash_snapshot(&cash_balances, portfolio, DateTime::now());
             }
         }
+    }
+
+    /// Apply the brokerage's authoritative cash to the portfolio.
+    fn apply_cash_snapshot(
+        &mut self,
+        cash_balances: &[(String, Price)],
+        portfolio: Option<&Arc<SecurityPortfolioManager>>,
+        now: DateTime,
+    ) {
+        if cash_balances.is_empty() {
+            // Brokerages report a failed cash query as no balances. Applying that
+            // would set cash to zero, so keep the current cash and retry.
+            tracing::warn!(
+                "authoritative brokerage cash synchronization returned no balances; keeping current cash and retrying"
+            );
+            self.cash_sync.request_failed(now);
+            return;
+        }
+        let cash = rlean_live::account_sync::settlement_cash(cash_balances);
+        if let Some(portfolio) = portfolio {
+            let previous_cash = *portfolio.cash.read();
+            let previous_value = portfolio.total_portfolio_value();
+            let delta = cash - previous_cash;
+            *portfolio.cash.write() = cash;
+            let material_threshold = previous_value.abs() * Decimal::new(2, 2);
+            if delta.abs() > material_threshold {
+                tracing::warn!(
+                    previous_cash = %previous_cash,
+                    brokerage_cash = %cash,
+                    delta = %delta,
+                    portfolio_value = %previous_value,
+                    "authoritative brokerage cash synchronization applied a material correction"
+                );
+            } else {
+                tracing::info!(
+                    previous_cash = %previous_cash,
+                    brokerage_cash = %cash,
+                    delta = %delta,
+                    "authoritative brokerage cash synchronization applied"
+                );
+            }
+        }
+        self.cash_sync.request_succeeded(now);
     }
 
     /// Apply a fill's cash/holdings effect to the portfolio. The caller has
@@ -1577,6 +1602,43 @@ mod tests {
         assert!(!state.request_in_flight);
         assert!(!state.should_request(rlean_core::NanosecondTimestamp(now.0 + 999_000_000)));
         assert!(state.should_request(rlean_core::NanosecondTimestamp(now.0 + 1_000_000_000)));
+    }
+
+    #[test]
+    fn failed_cash_query_keeps_portfolio_cash_and_retries_the_sync() {
+        let mut router = LiveBrokerageRouter::spawn(Box::new(MockBrokerage::new()));
+        let portfolio = Arc::new(SecurityPortfolioManager::new_live(dec!(48827.89)));
+        let now = ny_time(2026, 11, 13, 7, 45);
+        router.cash_sync = LiveCashSyncState::new(ny_time(2026, 11, 12, 8, 0));
+        assert!(router.cash_sync.should_request(now));
+        router.cash_sync.request_started();
+
+        // A failed brokerage query arrives as no balances; cash must not become zero.
+        router.apply_cash_snapshot(&[], Some(&portfolio), now);
+        assert_eq!(*portfolio.cash.read(), dec!(48827.89));
+        assert_eq!(router.cash_sync.failures, 1);
+        assert!(router
+            .cash_sync
+            .should_request(rlean_core::NanosecondTimestamp(now.0 + 1_000_000_000)));
+
+        // The retried query is applied normally once the brokerage answers.
+        let later = rlean_core::NanosecondTimestamp(now.0 + 1_000_000_000);
+        router.cash_sync.request_started();
+        router.apply_cash_snapshot(&[("USD".to_string(), dec!(48000))], Some(&portfolio), later);
+        assert_eq!(*portfolio.cash.read(), dec!(48000));
+        assert_eq!(router.cash_sync.failures, 0);
+        assert!(!router.cash_sync.should_request(later));
+        router.shutdown();
+    }
+
+    #[test]
+    fn submission_retries_outlast_a_brokerage_unavailable_for_minutes() {
+        let total: std::time::Duration = SUBMIT_BACKOFF.iter().sum();
+        assert!(total >= std::time::Duration::from_secs(600));
+        assert!(total <= std::time::Duration::from_secs(900));
+        let mut router = LiveBrokerageRouter::spawn(Box::new(MockBrokerage::new()));
+        assert_eq!(router.submit_backoff, SUBMIT_BACKOFF.to_vec());
+        router.shutdown();
     }
 
     #[test]
